@@ -1,0 +1,69 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "pix-mcp"
+version = "0.1.0"
+description = "Persistent headless 2D art and pixel-art MCP server with an isolated Python graphics scripting runtime"
+readme = "README.md"
+requires-python = ">=3.15.2"
+dependencies = [
+    "mcp>=2.0",
+    "pydantic>=2.0",
+    "numpy>=2.0",
+    "Pillow>=10.0",
+    "scipy>=1.14",
+    "scikit-image>=0.24",
+    "coloraide>=4.0",
+    "opensimplex>=0.4.5",
+    "shapely>=2.0",
+    "svgpathtools>=1.6",
+    "networkx>=3.3",
+    "freetype-py>=2.4",
+    "bdfparser>=2.2",
+    "rectpack>=0.2.2",
+    "pytweening>=1.2",
+    "imageio>=2.34",
+    "matplotlib>=3.9",
+    "orjson>=3.10",
+]
+
+[project.optional-dependencies]
+full = [
+    "opencv-python-headless>=4.10",
+    "skia-python>=87.0",
+    "resvg-py>=0.1",
+    "scikit-learn>=1.5",
+    "pyglm>=2.7",
+    "pymunk>=6.8",
+    "numba>=0.60",
+]
+3d = [
+    "moderngl>=5.11",
+    "trimesh>=4.4",
+    "pyglm>=2.7",
+]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.24",
+    "ruff>=0.8",
+]
+
+[project.scripts]
+pix-mcp = "pix_mcp.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/pix_mcp"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+line-length = 100
+target-version = "py315"
+
+[tool.ruff.lint]
+select = ["F", "W", "I"]
