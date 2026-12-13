@@ -1,5 +1,8 @@
 <p align="center">
-  <img src="assets/logo.png" alt="pix-mcp" width="640">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.png">
+    <img alt="pix-mcp" src="assets/logo-light.png" width="560">
+  </picture>
 </p>
 
 # pix-mcp
