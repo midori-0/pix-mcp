@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.png" alt="pix-mcp" width="640">
+</p>
+
 # pix-mcp
 
 A headless 2D graphics and pixel-art server implementing the Model Context Protocol (MCP). It stores multi-layer, multi-frame raster documents on disk and exposes a Python scripting runtime alongside structured inspection and export tools.
