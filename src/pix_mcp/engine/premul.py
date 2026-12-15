@@ -67,7 +67,9 @@ def premul_resize(
 
     if resample == "nearest":
         img = Image.fromarray(arr, mode="RGBA")
-        return np.asarray(img.resize((width, height), Image.Resampling.NEAREST), dtype=np.uint8)
+        return np.array(
+            img.resize((width, height), Image.Resampling.NEAREST), dtype=np.uint8, copy=True
+        )
 
     pil_filter = (
         Image.Resampling.BILINEAR if resample == "bilinear" else Image.Resampling.LANCZOS

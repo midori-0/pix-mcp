@@ -15,19 +15,31 @@ from scipy import ndimage
 from pix_mcp.assets import FontRegistry, get_palette_preset, list_palette_names
 from pix_mcp.engine import (
     composite_frame,
+    composite_layer_isolated,
     premul_resize,
+    render_svg_to_rgba,
     shift_rgba,
 )
 from pix_mcp.model import (
+    ALL_MATERIAL_ROLES,
     RGBA,
+    AdjustmentKind,
+    AdjustmentLayer,
     AnchorMode,
     BlendMode,
     CelPlacement,
+    ColorOverlayEffect,
     Document,
+    DropShadowEffect,
     Frame,
     GroupLayer,
+    InnerShadowEffect,
     Layer,
+    LayerEffect,
     LayerKind,
+    MaterialRole,
+    OuterGlowEffect,
+    OutlineEffect,
     PaletteEntry,
     RasterLayer,
     ReferenceLayer,
@@ -37,6 +49,7 @@ from pix_mcp.model import (
     SymmetryMode,
     Tag,
     TagDirection,
+    VectorLayer,
     new_cel_id,
     sanitize_slug,
     validate_safe_id,
@@ -48,8 +61,10 @@ from pix_mcp.ops import (
     nearest_palette_indices,
     offset_wrap,
     parse_color,
+    resolve_easing,
     resolve_palette_rgba,
     scale2x,
+    stamp,
 )
 from pix_mcp.storage.hashing import hash_rgba
 
@@ -98,6 +113,16 @@ def _pad_crop_array(arr: np.ndarray, new_w: int, new_h: int, dx: int, dy: int) -
     return out
 
 
+def _has_cels(layer: Layer) -> bool:
+    return layer.kind in ("raster", "reference")
+
+
+def _ensure_writable_u8(arr: np.ndarray) -> np.ndarray:
+    out = np.array(arr, dtype=np.uint8, copy=True, order="C")
+    out.flags.writeable = True
+    return out
+
+
 def _resize_mask_array(mask: np.ndarray, new_w: int, new_h: int, resample: ResampleMode) -> np.ndarray:
     pil = Image.fromarray(mask, mode="L")
     filt = {
@@ -106,7 +131,7 @@ def _resize_mask_array(mask: np.ndarray, new_w: int, new_h: int, resample: Resam
         "bilinear": Image.Resampling.BILINEAR,
         "lanczos": Image.Resampling.LANCZOS,
     }[resample]
-    return np.asarray(pil.resize((new_w, new_h), filt), dtype=np.uint8)
+    return np.array(pil.resize((new_w, new_h), filt), dtype=np.uint8, copy=True)
 
 
 def _scale2x_to_size(arr: np.ndarray, new_w: int, new_h: int) -> np.ndarray:
@@ -132,11 +157,12 @@ class LayerHandle:
 
     def _require_pixel_layer(self) -> RasterLayer | ReferenceLayer:
         layer = self._layer()
-        if layer.kind == "group":
+        if not _has_cels(layer):
+            hint = " Call layer.rasterize() first." if layer.kind == "vector" else ""
             raise TypeError(
-                f"Layer {layer.name!r} ({layer.id}) is a GroupLayer and has no pixel buffer."
+                f"Layer {layer.name!r} ({layer.id}) has kind={layer.kind!r} and no raster pixel buffer.{hint}"
             )
-        return layer
+        return layer  # type: ignore[return-value]
 
     def _require_unlocked(self) -> None:
         layer = self._layer()
@@ -249,12 +275,199 @@ class LayerHandle:
             raise TypeError(f"Layer {layer.name!r} is not a GroupLayer.")
         layer.passthrough = bool(value)
 
+    @property
+    def material_role(self) -> MaterialRole:
+        return self._layer().material_role
+
+    @material_role.setter
+    def material_role(self, value: MaterialRole) -> None:
+        if value not in ALL_MATERIAL_ROLES:
+            raise ValueError(
+                f"Invalid material_role {value!r}. Valid: {list(ALL_MATERIAL_ROLES)}"
+            )
+        self._layer().material_role = value
+
+    # ---- VectorLayer properties & rasterization ----
+
+    @property
+    def svg(self) -> str:
+        layer = self._layer()
+        if not isinstance(layer, VectorLayer):
+            raise TypeError(f"Layer {layer.name!r} (kind={layer.kind!r}) is not a VectorLayer.")
+        return layer.svg
+
+    @svg.setter
+    def svg(self, value: str) -> None:
+        self._require_unlocked()
+        layer = self._layer()
+        if not isinstance(layer, VectorLayer):
+            raise TypeError(f"Layer {layer.name!r} (kind={layer.kind!r}) is not a VectorLayer.")
+        layer.svg = str(value)
+
+    @property
+    def font_files(self) -> list[str]:
+        layer = self._layer()
+        if not isinstance(layer, VectorLayer):
+            raise TypeError(f"Layer {layer.name!r} (kind={layer.kind!r}) is not a VectorLayer.")
+        return list(layer.font_files)
+
+    @font_files.setter
+    def font_files(self, value: Sequence[str]) -> None:
+        self._require_unlocked()
+        layer = self._layer()
+        if not isinstance(layer, VectorLayer):
+            raise TypeError(f"Layer {layer.name!r} (kind={layer.kind!r}) is not a VectorLayer.")
+        layer.font_files = [str(p) for p in value]
+
+    def rasterize(self) -> LayerHandle:
+        """Convert a VectorLayer in-place into a RasterLayer at current canvas resolution."""
+        self._require_unlocked()
+        doc = self._doc_handle._staged.doc
+        layer = self._layer()
+        if not isinstance(layer, VectorLayer):
+            raise TypeError(f"Layer {layer.name!r} (kind={layer.kind!r}) is not a VectorLayer.")
+
+        rendered = render_svg_to_rgba(
+            layer.svg, doc.width, doc.height, tuple(layer.font_files)
+        )
+        shifted = _ensure_writable_u8(shift_rgba(rendered, layer.offset_x, layer.offset_y))
+
+        raster = RasterLayer(
+            id=layer.id,
+            name=layer.name,
+            visible=layer.visible,
+            opacity=layer.opacity,
+            blend_mode=layer.blend_mode,
+            locked=layer.locked,
+            alpha_lock=layer.alpha_lock,
+            clip_to_below=layer.clip_to_below,
+            mask_hash=layer.mask_hash,
+            parent_id=layer.parent_id,
+            effects=[e.model_copy() for e in layer.effects],
+            material_role=layer.material_role,
+        )
+        idx = next(i for i, l in enumerate(doc.layers) if l.id == layer.id)
+        doc.layers[idx] = raster
+
+        bhash = hash_rgba(shifted)
+        for frame in doc.frames:
+            cid = new_cel_id()
+            doc.cel_contents[cid] = bhash
+            self._doc_handle._staged.staged_cels[cid] = shifted.copy()
+            doc.set_cel(raster.id, frame.id, CelPlacement(cel_id=cid))
+
+        return self
+
+    # ---- AdjustmentLayer properties ----
+
+    @property
+    def adjustment(self) -> AdjustmentKind:
+        layer = self._layer()
+        if not isinstance(layer, AdjustmentLayer):
+            raise TypeError(
+                f"Layer {layer.name!r} (kind={layer.kind!r}) is not an AdjustmentLayer."
+            )
+        return layer.adjustment
+
+    @adjustment.setter
+    def adjustment(self, value: AdjustmentKind) -> None:
+        self._require_unlocked()
+        layer = self._layer()
+        if not isinstance(layer, AdjustmentLayer):
+            raise TypeError(
+                f"Layer {layer.name!r} (kind={layer.kind!r}) is not an AdjustmentLayer."
+            )
+        layer.adjustment = value
+
+    @property
+    def params(self) -> dict[str, Any]:
+        layer = self._layer()
+        if not isinstance(layer, AdjustmentLayer):
+            raise TypeError(
+                f"Layer {layer.name!r} (kind={layer.kind!r}) is not an AdjustmentLayer."
+            )
+        return layer.params
+
+    @params.setter
+    def params(self, value: dict[str, Any]) -> None:
+        self._require_unlocked()
+        layer = self._layer()
+        if not isinstance(layer, AdjustmentLayer):
+            raise TypeError(
+                f"Layer {layer.name!r} (kind={layer.kind!r}) is not an AdjustmentLayer."
+            )
+        layer.params = dict(value)
+
+    # ---- Non-destructive Layer Effects ----
+
+    @property
+    def effects(self) -> list[LayerEffect]:
+        return list(self._layer().effects)
+
+    @effects.setter
+    def effects(self, value: Sequence[LayerEffect | dict[str, Any]]) -> None:
+        self._require_unlocked()
+        parsed: list[LayerEffect] = []
+        for item in value:
+            if isinstance(item, dict):
+                kind = item.get("kind")
+                if not isinstance(kind, str):
+                    raise ValueError("Effect dict must include a 'kind' field.")
+                kw = {k: v for k, v in item.items() if k != "kind"}
+                parsed.append(self._build_effect(kind, **kw))
+            else:
+                parsed.append(item.model_copy())
+        self._layer().effects = parsed
+
+    def _build_effect(self, kind: str, **kwargs: Any) -> LayerEffect:
+        kw = dict(kwargs)
+        if "color" in kw and not (
+            isinstance(kw["color"], tuple) and len(kw["color"]) == 4
+        ):
+            kw["color"] = parse_color(kw["color"], self._doc_handle._staged.doc.palette)
+        mapping: dict[str, type[Any]] = {
+            "outline": OutlineEffect,
+            "drop_shadow": DropShadowEffect,
+            "outer_glow": OuterGlowEffect,
+            "inner_shadow": InnerShadowEffect,
+            "color_overlay": ColorOverlayEffect,
+        }
+        cls = mapping.get(kind)
+        if cls is None:
+            raise ValueError(
+                f"Unknown effect kind {kind!r}. Valid: {list(mapping.keys())}"
+            )
+        return cls(**kw)
+
+    def add_effect(self, kind: str, **kwargs: Any) -> LayerEffect:
+        """Append a non-destructive effect (outline, drop_shadow, outer_glow, inner_shadow, color_overlay)."""
+        self._require_unlocked()
+        eff = self._build_effect(kind, **kwargs)
+        self._layer().effects.append(eff)
+        return eff
+
+    def remove_effect(self, index_or_kind: int | str) -> None:
+        """Remove a layer effect by index or remove all effects of a given `kind`."""
+        self._require_unlocked()
+        layer = self._layer()
+        if isinstance(index_or_kind, int):
+            del layer.effects[index_or_kind]
+        else:
+            before = len(layer.effects)
+            layer.effects = [e for e in layer.effects if e.kind != index_or_kind]
+            if len(layer.effects) == before:
+                raise KeyError(f"No effect of kind {index_or_kind!r} on layer {layer.name!r}.")
+
+    def clear_effects(self) -> None:
+        self._require_unlocked()
+        self._layer().effects = []
+
     # ---- Offset & Cel opacity ----
 
     @property
     def offset(self) -> tuple[int, int]:
         layer = self._layer()
-        if layer.kind == "group":
+        if isinstance(layer, (GroupLayer, VectorLayer)):
             return (layer.offset_x, layer.offset_y)
         pl = self._active_placement()
         return (pl.offset_x, pl.offset_y)
@@ -263,7 +476,7 @@ class LayerHandle:
     def offset(self, value: tuple[int, int]) -> None:
         dx, dy = int(value[0]), int(value[1])
         layer = self._layer()
-        if layer.kind == "group":
+        if isinstance(layer, (GroupLayer, VectorLayer)):
             layer.offset_x = dx
             layer.offset_y = dy
         else:
@@ -624,6 +837,13 @@ class DocumentHandle:
         blend_mode: BlendMode = "normal",
         opacity: float = 1.0,
         passthrough: bool = True,
+        svg: str = "",
+        font_files: Sequence[str] | None = None,
+        adjustment: AdjustmentKind = "hsl",
+        params: dict[str, Any] | None = None,
+        material_role: MaterialRole = "none",
+        clip_to_below: bool = False,
+        visible: bool = True,
     ) -> LayerHandle:
         doc = self._staged.doc
         if len(doc.layers) >= self._max_layers:
@@ -643,7 +863,13 @@ class DocumentHandle:
         new_layer: Layer
         if kind == "raster":
             new_layer = RasterLayer(
-                name=name, parent_id=parent_id, blend_mode=blend_mode, opacity=opacity
+                name=name,
+                parent_id=parent_id,
+                blend_mode=blend_mode,
+                opacity=opacity,
+                material_role=material_role,
+                clip_to_below=clip_to_below,
+                visible=visible,
             )
         elif kind == "group":
             new_layer = GroupLayer(
@@ -652,17 +878,50 @@ class DocumentHandle:
                 blend_mode=blend_mode,
                 opacity=opacity,
                 passthrough=passthrough,
+                material_role=material_role,
+                clip_to_below=clip_to_below,
+                visible=visible,
             )
         elif kind == "reference":
             new_layer = ReferenceLayer(
-                name=name, parent_id=parent_id, blend_mode=blend_mode, opacity=opacity
+                name=name,
+                parent_id=parent_id,
+                blend_mode=blend_mode,
+                opacity=opacity,
+                material_role=material_role,
+                clip_to_below=clip_to_below,
+                visible=visible,
+            )
+        elif kind == "vector":
+            new_layer = VectorLayer(
+                name=name,
+                parent_id=parent_id,
+                blend_mode=blend_mode,
+                opacity=opacity,
+                svg=str(svg),
+                font_files=[str(p) for p in font_files] if font_files else [],
+                material_role=material_role,
+                clip_to_below=clip_to_below,
+                visible=visible,
+            )
+        elif kind == "adjustment":
+            new_layer = AdjustmentLayer(
+                name=name,
+                parent_id=parent_id,
+                blend_mode=blend_mode,
+                opacity=opacity,
+                adjustment=adjustment,
+                params=dict(params) if params else {},
+                material_role=material_role,
+                clip_to_below=clip_to_below,
+                visible=visible,
             )
         else:
             raise ValueError(f"Invalid layer kind {kind!r}.")
 
         self._insert_layer_at_parent_index(new_layer, parent_id, index)
 
-        if kind != "group":
+        if _has_cels(new_layer):
             empty = np.zeros((doc.height, doc.width, 4), dtype=np.uint8)
             empty_hash = hash_rgba(empty)
             for frame in doc.frames:
@@ -674,6 +933,152 @@ class DocumentHandle:
                 doc.active_layer_id = new_layer.id
 
         return LayerHandle(self, new_layer.id)
+
+    def add_vector_layer(
+        self,
+        name: str,
+        svg: str = "",
+        *,
+        parent: str | LayerHandle | None = None,
+        index: int | None = None,
+        blend_mode: BlendMode = "normal",
+        opacity: float = 1.0,
+        offset: tuple[int, int] = (0, 0),
+        font_files: Sequence[str] | None = None,
+        material_role: MaterialRole = "none",
+        clip_to_below: bool = False,
+    ) -> LayerHandle:
+        """Create a first-class non-destructive VectorLayer backed by SVG source."""
+        lh = self.add_layer(
+            name,
+            kind="vector",
+            parent=parent,
+            index=index,
+            blend_mode=blend_mode,
+            opacity=opacity,
+            svg=svg,
+            font_files=font_files,
+            material_role=material_role,
+            clip_to_below=clip_to_below,
+        )
+        if offset != (0, 0):
+            lh.offset = offset
+        return lh
+
+    def add_adjustment_layer(
+        self,
+        name: str,
+        adjustment: AdjustmentKind = "hsl",
+        *,
+        params: dict[str, Any] | None = None,
+        parent: str | LayerHandle | None = None,
+        index: int | None = None,
+        blend_mode: BlendMode = "normal",
+        opacity: float = 1.0,
+        clip_to_below: bool = False,
+        **kwparams: Any,
+    ) -> LayerHandle:
+        """Create a non-destructive AdjustmentLayer (accepts `params={...}` or keyword params)."""
+        merged_params: dict[str, Any] = {}
+        if params:
+            merged_params.update(params)
+        if kwparams:
+            merged_params.update(kwparams)
+        return self.add_layer(
+            name,
+            kind="adjustment",
+            parent=parent,
+            index=index,
+            blend_mode=blend_mode,
+            opacity=opacity,
+            adjustment=adjustment,
+            params=merged_params,
+            clip_to_below=clip_to_below,
+        )
+
+    def set_material_map(
+        self,
+        role: MaterialRole,
+        arr: np.ndarray,
+        *,
+        name: str | None = None,
+        visible: bool | None = None,
+    ) -> LayerHandle:
+        """Store a PBR material channel map (`albedo`, `normal`, `roughness`, `metallic`, `height`, `ao`, `emissive`).
+
+        Accepts either `(H, W, 4)` RGBA uint8, `(H, W, 3)` RGB uint8/float, or `(H, W)`
+        scalar grayscale uint8 or float32 in `[0, 1]`. Reuses an existing layer with the
+        same `material_role` if present, otherwise creates one (defaulting non-albedo data
+        maps to `visible=False` so they do not obscure albedo during regular compositing).
+        """
+        if role == "none" or role not in ALL_MATERIAL_ROLES:
+            raise ValueError(
+                f"role must be a PBR material role in {[r for r in ALL_MATERIAL_ROLES if r != 'none']}, got {role!r}"
+            )
+        doc = self._staged.doc
+        data = np.asarray(arr)
+        if data.ndim == 2:
+            if np.issubdtype(data.dtype, np.floating):
+                g = np.rint(np.clip(data, 0.0, 1.0) * 255.0).astype(np.uint8)
+            else:
+                g = np.clip(data, 0, 255).astype(np.uint8)
+            rgba = np.empty((g.shape[0], g.shape[1], 4), dtype=np.uint8)
+            rgba[..., 0] = g
+            rgba[..., 1] = g
+            rgba[..., 2] = g
+            rgba[..., 3] = 255
+        elif data.ndim == 3 and data.shape[2] == 3:
+            if np.issubdtype(data.dtype, np.floating):
+                rgb = np.rint(np.clip(data, 0.0, 1.0) * 255.0).astype(np.uint8)
+            else:
+                rgb = np.clip(data, 0, 255).astype(np.uint8)
+            rgba = np.empty((rgb.shape[0], rgb.shape[1], 4), dtype=np.uint8)
+            rgba[..., :3] = rgb
+            rgba[..., 3] = 255
+        elif data.ndim == 3 and data.shape[2] == 4:
+            if np.issubdtype(data.dtype, np.floating):
+                rgba = np.rint(np.clip(data, 0.0, 1.0) * 255.0).astype(np.uint8)
+            else:
+                rgba = np.ascontiguousarray(data, dtype=np.uint8)
+        else:
+            raise ValueError(
+                f"Material map array must have shape (H, W), (H, W, 3), or (H, W, 4), got {data.shape}"
+            )
+
+        if rgba.shape != (doc.height, doc.width, 4):
+            raise ValueError(
+                f"Material map shape {rgba.shape[:2]} does not match canvas {(doc.height, doc.width)}"
+            )
+
+        existing = next(
+            (l for l in doc.layers if l.material_role == role and _has_cels(l)), None
+        )
+        if existing is not None:
+            lh = LayerHandle(self, existing.id)
+            if name is not None:
+                lh.name = name
+            if visible is not None:
+                lh.visible = visible
+        else:
+            default_names = {
+                "albedo": "Albedo",
+                "normal": "Normal",
+                "roughness": "Roughness",
+                "metallic": "Metallic",
+                "height": "Height",
+                "ao": "AO",
+                "emissive": "Emissive",
+            }
+            lh = self.add_layer(
+                name or default_names[role],
+                kind="raster",
+                material_role=role,
+                visible=(role == "albedo") if visible is None else bool(visible),
+            )
+
+        with self.ignore_selection():
+            lh.array = rgba
+        return lh
 
     def delete_layer(self, ref: str | int | LayerHandle) -> None:
         doc = self._staged.doc
@@ -703,13 +1108,14 @@ class DocumentHandle:
         doc = self._staged.doc
         src = doc.get_layer(ref.id) if isinstance(ref, LayerHandle) else doc.find_layer(ref)
         if src.kind == "group":
-            raise TypeError("duplicate_layer currently supports raster and reference layers.")
+            raise TypeError("duplicate_layer currently supports non-group layers.")
         if len(doc.layers) >= self._max_layers:
             raise ValueError(f"Cannot exceed max_layers ({self._max_layers}).")
 
         dup_name = name or f"{src.name} Copy"
         new_layer = src.model_copy(
-            update={"id": RasterLayer(name=dup_name).id, "name": dup_name}
+            deep=True,
+            update={"id": RasterLayer(name=dup_name).id, "name": dup_name},
         )
         src_idx = next(i for i, l in enumerate(doc.layers) if l.id == src.id)
         doc.layers.insert(src_idx + 1, new_layer)
@@ -718,6 +1124,9 @@ class DocumentHandle:
         src_mask = self._staged.get_mask_array(src)
         if src_mask is not None:
             self._staged.set_mask_array(new_layer.id, src_mask.copy())
+
+        if not _has_cels(src):
+            return LayerHandle(self, new_layer.id)
 
         # Copy per-frame cels preserving internal linking within the duplicated layer
         cel_remap: dict[str, str] = {}
@@ -756,9 +1165,9 @@ class DocumentHandle:
         if pos == 0:
             raise ValueError(f"Layer {top.name!r} has no sibling layer below it to merge down.")
         bottom = siblings[pos - 1]
-        if bottom.kind == "group":
+        if not _has_cels(bottom):
             raise TypeError(
-                f"Layer below {top.name!r} is GroupLayer {bottom.name!r}; flatten_group it first."
+                f"Layer below {top.name!r} has kind={bottom.kind!r} and cannot be merged onto directly."
             )
 
         live_doc, resolver = self._staged.make_live_view()
@@ -925,7 +1334,7 @@ class DocumentHandle:
         empty_hash = hash_rgba(empty)
 
         for layer in doc.layers:
-            if layer.kind == "group":
+            if not _has_cels(layer):
                 continue
             if src_frame is not None:
                 src_pl = doc.get_cel(layer.id, src_frame.id)
@@ -1011,8 +1420,8 @@ class DocumentHandle:
             if isinstance(layer_ref, LayerHandle)
             else doc.find_layer(layer_ref)
         )
-        if layer.kind == "group":
-            raise TypeError(f"GroupLayer {layer.name!r} has no cels.")
+        if not _has_cels(layer):
+            raise TypeError(f"Layer {layer.name!r} (kind={layer.kind!r}) has no cels.")
         f_src = doc.get_frame(int(src_frame))
         f_dst = doc.get_frame(int(dst_frame))
         src_pl = doc.get_cel(layer.id, f_src.id)
@@ -1035,8 +1444,8 @@ class DocumentHandle:
             if isinstance(layer_ref, LayerHandle)
             else doc.find_layer(layer_ref)
         )
-        if layer.kind == "group":
-            raise TypeError(f"GroupLayer {layer.name!r} has no cels.")
+        if not _has_cels(layer):
+            raise TypeError(f"Layer {layer.name!r} (kind={layer.kind!r}) has no cels.")
         fidx = self._frame_index if frame is None else int(frame)
         frm = doc.get_frame(fidx)
         pl = doc.get_cel(layer.id, frm.id)
@@ -1064,8 +1473,8 @@ class DocumentHandle:
             if isinstance(layer_ref, LayerHandle)
             else doc.find_layer(layer_ref)
         )
-        if layer.kind == "group":
-            raise TypeError(f"GroupLayer {layer.name!r} has no cels.")
+        if not _has_cels(layer):
+            raise TypeError(f"Layer {layer.name!r} (kind={layer.kind!r}) has no cels.")
         fidx = self._frame_index if frame is None else int(frame)
         frm = doc.get_frame(fidx)
         pl = doc.get_cel(layer.id, frm.id)
@@ -1080,6 +1489,277 @@ class DocumentHandle:
             if not 0.0 <= op <= 1.0:
                 raise ValueError(f"opacity must be in 0.0..1.0, got {op}")
             pl.opacity = op
+
+    def _ensure_frame_range(self, start_frame: int, end_frame: int) -> tuple[int, int]:
+        sf, ef = int(start_frame), int(end_frame)
+        if sf < 0 or ef < sf:
+            raise ValueError(f"Invalid frame range {sf}..{ef} (require 0 <= start <= end).")
+        n = len(self._staged.doc.frames)
+        if ef >= n:
+            raise IndexError(f"end_frame {ef} out of range (valid: 0..{n - 1}).")
+        return sf, ef
+
+    def tween_offset(
+        self,
+        layer_ref: str | int | LayerHandle,
+        start_frame: int,
+        end_frame: int,
+        start_offset: tuple[int, int],
+        end_offset: tuple[int, int],
+        *,
+        easing: str | Any = "linear",
+        link_source_cel: bool = True,
+    ) -> None:
+        """Interpolate per-frame cel offsets across `start_frame..end_frame` using `easing`.
+
+        When `link_source_cel=True`, links cels in the range to `start_frame`'s cel_id so
+        all tweened frames share a single pixel buffer cleanly.
+        """
+        doc = self._staged.doc
+        layer = (
+            doc.get_layer(layer_ref.id)
+            if isinstance(layer_ref, LayerHandle)
+            else doc.find_layer(layer_ref)
+        )
+        if not _has_cels(layer):
+            raise TypeError(f"Layer {layer.name!r} (kind={layer.kind!r}) has no cels to tween.")
+        sf, ef = self._ensure_frame_range(start_frame, end_frame)
+        ease_fn = resolve_easing(easing)
+        span = max(1, ef - sf)
+        sx0, sy0 = float(start_offset[0]), float(start_offset[1])
+        sx1, sy1 = float(end_offset[0]), float(end_offset[1])
+
+        src_frm = doc.get_frame(sf)
+        src_pl = doc.get_cel(layer.id, src_frm.id)
+        if src_pl is None:
+            raise KeyError(f"No cel at layer {layer.name!r}, frame {sf}.")
+
+        for fi in range(sf, ef + 1):
+            t = 0.0 if ef == sf else (fi - sf) / float(span)
+            et = float(ease_fn(t))
+            ox = int(round(sx0 + (sx1 - sx0) * et))
+            oy = int(round(sy0 + (sy1 - sy0) * et))
+            frm = doc.get_frame(fi)
+            pl = doc.get_cel(layer.id, frm.id)
+            if pl is None:
+                doc.set_cel(
+                    layer.id,
+                    frm.id,
+                    CelPlacement(cel_id=src_pl.cel_id, offset_x=ox, offset_y=oy, opacity=src_pl.opacity),
+                )
+            else:
+                if link_source_cel and fi > sf:
+                    pl.cel_id = src_pl.cel_id
+                pl.offset_x = ox
+                pl.offset_y = oy
+        doc.prune_unused_cel_contents()
+
+    def tween_opacity(
+        self,
+        layer_ref: str | int | LayerHandle,
+        start_frame: int,
+        end_frame: int,
+        start_opacity: float,
+        end_opacity: float,
+        *,
+        easing: str | Any = "linear",
+    ) -> None:
+        """Interpolate per-frame cel opacity across `start_frame..end_frame` using `easing`."""
+        doc = self._staged.doc
+        layer = (
+            doc.get_layer(layer_ref.id)
+            if isinstance(layer_ref, LayerHandle)
+            else doc.find_layer(layer_ref)
+        )
+        if not _has_cels(layer):
+            raise TypeError(f"Layer {layer.name!r} (kind={layer.kind!r}) has no cels to tween.")
+        sf, ef = self._ensure_frame_range(start_frame, end_frame)
+        ease_fn = resolve_easing(easing)
+        span = max(1, ef - sf)
+        o0, o1 = float(start_opacity), float(end_opacity)
+
+        for fi in range(sf, ef + 1):
+            t = 0.0 if ef == sf else (fi - sf) / float(span)
+            et = float(ease_fn(t))
+            op = max(0.0, min(1.0, o0 + (o1 - o0) * et))
+            frm = doc.get_frame(fi)
+            pl = doc.get_cel(layer.id, frm.id)
+            if pl is None:
+                raise KeyError(f"No cel at layer {layer.name!r}, frame {fi}.")
+            pl.opacity = op
+
+    def tween_transform(
+        self,
+        layer_ref: str | int | LayerHandle,
+        start_frame: int,
+        end_frame: int,
+        *,
+        start_pos: tuple[float, float] = (0.0, 0.0),
+        end_pos: tuple[float, float] = (0.0, 0.0),
+        start_angle: float = 0.0,
+        end_angle: float = 0.0,
+        start_scale: float = 1.0,
+        end_scale: float = 1.0,
+        pivot: tuple[float, float] | None = None,
+        easing: str | Any = "linear",
+        pixel_art: bool = True,
+    ) -> None:
+        """Generate transformed frames across `start_frame..end_frame` from `start_frame`'s sprite.
+
+        Each frame is rendered cleanly from the original `start_frame` pixels (zero cumulative
+        resampling degradation), using RotSprite + nearest when `pixel_art=True` or
+        premultiplied-alpha smooth transforms when `pixel_art=False`.
+        """
+        doc = self._staged.doc
+        layer = (
+            doc.get_layer(layer_ref.id)
+            if isinstance(layer_ref, LayerHandle)
+            else doc.find_layer(layer_ref)
+        )
+        if not _has_cels(layer):
+            raise TypeError(f"Layer {layer.name!r} (kind={layer.kind!r}) has no cels to tween.")
+        if layer.locked:
+            raise PermissionError(f"Layer {layer.name!r} is locked.")
+        sf, ef = self._ensure_frame_range(start_frame, end_frame)
+        ease_fn = resolve_easing(easing)
+        span = max(1, ef - sf)
+
+        src_frm = doc.get_frame(sf)
+        src_pl = doc.get_cel(layer.id, src_frm.id)
+        if src_pl is None:
+            raise KeyError(f"No cel at layer {layer.name!r}, frame {sf}.")
+        src_full = self._staged.get_cel_array(src_pl.cel_id).copy()
+
+        ys, xs = np.nonzero(src_full[..., 3] > 0)
+        if len(xs) == 0:
+            return
+        x0, x1 = int(xs.min()), int(xs.max()) + 1
+        y0, y1 = int(ys.min()), int(ys.max()) + 1
+        patch = src_full[y0:y1, x0:x1].copy()
+        ph, pw = patch.shape[0], patch.shape[1]
+
+        # Pivot in full-canvas coordinates defaults to tight sprite center
+        if pivot is None:
+            piv_canvas_x = x0 + pw / 2.0
+            piv_canvas_y = y0 + ph / 2.0
+        else:
+            piv_canvas_x, piv_canvas_y = float(pivot[0]), float(pivot[1])
+        piv_local_x = piv_canvas_x - x0
+        piv_local_y = piv_canvas_y - y0
+
+        for fi in range(sf, ef + 1):
+            t = 0.0 if ef == sf else (fi - sf) / float(span)
+            et = float(ease_fn(t))
+            dx = float(start_pos[0]) + (float(end_pos[0]) - float(start_pos[0])) * et
+            dy = float(start_pos[1]) + (float(end_pos[1]) - float(start_pos[1])) * et
+            ang = float(start_angle) + (float(end_angle) - float(start_angle)) * et
+            sc = max(0.01, float(start_scale) + (float(end_scale) - float(start_scale)) * et)
+
+            # Rotate vector from pivot to patch center clockwise by `ang`
+            vx = (pw / 2.0 - piv_local_x) * sc
+            vy = (ph / 2.0 - piv_local_y) * sc
+            rad = np.deg2rad(ang)
+            rx = vx * float(np.cos(rad)) - vy * float(np.sin(rad))
+            ry = vx * float(np.sin(rad)) + vy * float(np.cos(rad))
+
+            out = np.zeros((doc.height, doc.width, 4), dtype=np.uint8)
+            stamp(
+                out,
+                patch,
+                int(round(piv_canvas_x + dx + rx)),
+                int(round(piv_canvas_y + dy + ry)),
+                scale=sc,
+                angle_deg=-ang,
+                pixel_art=pixel_art,
+                anchor="center",
+            )
+            frm = doc.get_frame(fi)
+            ncid = new_cel_id()
+            doc.cel_contents[ncid] = hash_rgba(out)
+            self._staged.staged_cels[ncid] = out
+            existing_pl = doc.get_cel(layer.id, frm.id)
+            if existing_pl is None:
+                doc.set_cel(layer.id, frm.id, CelPlacement(cel_id=ncid))
+            else:
+                existing_pl.cel_id = ncid
+                existing_pl.offset_x = 0
+                existing_pl.offset_y = 0
+        doc.prune_unused_cel_contents()
+
+    def cycle_palette(
+        self,
+        layer_ref: str | int | LayerHandle,
+        start_idx: int,
+        end_idx: int,
+        *,
+        frame_count: int | None = None,
+        start_frame: int = 0,
+        direction: int = 1,
+        palette: PaletteLike | None = None,
+    ) -> list[int]:
+        """Generate classic pixel-art palette-cycling animation across a contiguous palette ramp.
+
+        Cycles palette indices `[start_idx..end_idx]` inclusive on `layer_ref` over `frame_count`
+        frames (defaulting to `end_idx - start_idx + 1`), creating new frames automatically if needed.
+        """
+        doc = self._staged.doc
+        layer = (
+            doc.get_layer(layer_ref.id)
+            if isinstance(layer_ref, LayerHandle)
+            else doc.find_layer(layer_ref)
+        )
+        if not _has_cels(layer):
+            raise TypeError(f"Layer {layer.name!r} (kind={layer.kind!r}) has no cels.")
+        if layer.locked:
+            raise PermissionError(f"Layer {layer.name!r} is locked.")
+
+        pal_src = palette if palette is not None else doc.palette
+        pal_rgba = resolve_palette_rgba(pal_src)
+        si, ei = int(start_idx), int(end_idx)
+        if not (0 <= si <= ei < len(pal_rgba)):
+            raise ValueError(
+                f"Palette cycle range {si}..{ei} out of bounds for palette of size {len(pal_rgba)}."
+            )
+        ramp_len = ei - si + 1
+        n_frames = ramp_len if frame_count is None else max(1, int(frame_count))
+        sf = int(start_frame)
+        if sf < 0 or sf >= len(doc.frames):
+            raise IndexError(f"start_frame {sf} out of range (0..{len(doc.frames) - 1}).")
+
+        # Ensure sufficient frames exist (linking all OTHER layers from start_frame)
+        other_layers = [l.id for l in doc.layers if l.id != layer.id and _has_cels(l)]
+        while len(doc.frames) < sf + n_frames:
+            self.add_frame(
+                duration_ms=doc.frames[sf].duration_ms,
+                duplicate_from=sf,
+                link_layers=other_layers,
+            )
+
+        saved_frame = self._frame_index
+        try:
+            self._frame_index = sf
+            lh = LayerHandle(self, layer.id)
+            base_indices = lh.to_indices(pal_src)
+            populated: list[int] = []
+            for k in range(n_frames):
+                fi = sf + k
+                populated.append(fi)
+                if k == 0:
+                    continue
+                shift = (k * int(direction)) % ramp_len
+                cycled = base_indices.copy()
+                in_ramp = (base_indices >= si) & (base_indices <= ei)
+                cycled[in_ramp] = si + ((base_indices[in_ramp] - si + shift) % ramp_len)
+                # Ensure independent cel on frame fi
+                frm = doc.get_frame(fi)
+                pl = doc.get_cel(layer.id, frm.id)
+                if pl is not None and pl.cel_id == doc.get_cel(layer.id, doc.get_frame(sf).id).cel_id:  # type: ignore[union-attr]
+                    self.unlink_cel(layer.id, frame=fi)
+                self._frame_index = fi
+                lh.from_indices(cycled, pal_src)
+            return populated
+        finally:
+            self._frame_index = saved_frame
 
     # ---- Tags, Palettes, Metadata ----
 
@@ -1252,31 +1932,46 @@ class DocumentHandle:
         if resample is None:
             dx, dy = _compute_anchor_offset(old_w, old_h, new_w, new_h, anchor)
             for cid, arr in list(self._staged.staged_cels.items()):
-                self._staged.staged_cels[cid] = _pad_crop_array(arr, new_w, new_h, dx, dy)
+                self._staged.staged_cels[cid] = _ensure_writable_u8(
+                    _pad_crop_array(arr, new_w, new_h, dx, dy)
+                )
             for lid, m in list(self._staged.staged_masks.items()):
                 if m is not None:
-                    self._staged.staged_masks[lid] = _pad_crop_array(m, new_w, new_h, dx, dy)
+                    self._staged.staged_masks[lid] = _ensure_writable_u8(
+                        _pad_crop_array(m, new_w, new_h, dx, dy)
+                    )
             if self._staged.staged_selection is not None:
-                self._staged.staged_selection = _pad_crop_array(
-                    self._staged.staged_selection, new_w, new_h, dx, dy
+                self._staged.staged_selection = _ensure_writable_u8(
+                    _pad_crop_array(self._staged.staged_selection, new_w, new_h, dx, dy)
                 )
                 self._staged.selection_modified = True
+            for layer in doc.layers:
+                if isinstance(layer, VectorLayer) and (layer.offset_x or layer.offset_y):
+                    layer.offset_x += dx
+                    layer.offset_y += dy
         else:
+            sx = new_w / float(old_w)
+            sy = new_h / float(old_h)
             for cid, arr in list(self._staged.staged_cels.items()):
                 if resample == "scale2x":
-                    self._staged.staged_cels[cid] = _scale2x_to_size(arr, new_w, new_h)
+                    resized = _scale2x_to_size(arr, new_w, new_h)
                 else:
-                    self._staged.staged_cels[cid] = premul_resize(
-                        arr, new_w, new_h, resample=resample
-                    )
+                    resized = premul_resize(arr, new_w, new_h, resample=resample)
+                self._staged.staged_cels[cid] = _ensure_writable_u8(resized)
             for lid, m in list(self._staged.staged_masks.items()):
                 if m is not None:
-                    self._staged.staged_masks[lid] = _resize_mask_array(m, new_w, new_h, resample)
+                    self._staged.staged_masks[lid] = _ensure_writable_u8(
+                        _resize_mask_array(m, new_w, new_h, resample)
+                    )
             if self._staged.staged_selection is not None:
-                self._staged.staged_selection = _resize_mask_array(
-                    self._staged.staged_selection, new_w, new_h, resample
+                self._staged.staged_selection = _ensure_writable_u8(
+                    _resize_mask_array(self._staged.staged_selection, new_w, new_h, resample)
                 )
                 self._staged.selection_modified = True
+            for layer in doc.layers:
+                if isinstance(layer, VectorLayer) and (layer.offset_x or layer.offset_y):
+                    layer.offset_x = int(round(layer.offset_x * sx))
+                    layer.offset_y = int(round(layer.offset_y * sy))
 
         doc.width = new_w
         doc.height = new_h
@@ -1323,15 +2018,23 @@ class DocumentHandle:
         self._staged.ensure_all_cels_staged()
         self._staged.reset_baselines()
         for cid, arr in list(self._staged.staged_cels.items()):
-            self._staged.staged_cels[cid] = _pad_crop_array(arr, cw, ch, -cx, -cy)
+            self._staged.staged_cels[cid] = _ensure_writable_u8(
+                _pad_crop_array(arr, cw, ch, -cx, -cy)
+            )
         for lid, m in list(self._staged.staged_masks.items()):
             if m is not None:
-                self._staged.staged_masks[lid] = _pad_crop_array(m, cw, ch, -cx, -cy)
+                self._staged.staged_masks[lid] = _ensure_writable_u8(
+                    _pad_crop_array(m, cw, ch, -cx, -cy)
+                )
         if self._staged.staged_selection is not None:
-            self._staged.staged_selection = _pad_crop_array(
-                self._staged.staged_selection, cw, ch, -cx, -cy
+            self._staged.staged_selection = _ensure_writable_u8(
+                _pad_crop_array(self._staged.staged_selection, cw, ch, -cx, -cy)
             )
             self._staged.selection_modified = True
+        for layer in doc.layers:
+            if isinstance(layer, VectorLayer) and (cx != 0 or cy != 0):
+                layer.offset_x -= cx
+                layer.offset_y -= cy
 
         doc.width = cw
         doc.height = ch
@@ -1607,8 +2310,14 @@ class RefDocumentHandle:
     def layer(self, ref: str | int | None = None, *, frame: int = 0) -> np.ndarray:
         """Return a read-only (H, W, 4) uint8 array for the referenced layer at `frame`."""
         lyr = self._doc.find_layer(ref)
-        if lyr.kind == "group":
-            raise TypeError(f"Layer {lyr.name!r} is a GroupLayer; use composite().")
+        if lyr.kind in ("group", "adjustment"):
+            raise TypeError(f"Layer {lyr.name!r} (kind={lyr.kind!r}); use composite().")
+        if lyr.kind == "vector":
+            arr = composite_layer_isolated(
+                self._doc, lyr.id, int(frame), self._store, include_reference=True
+            )
+            arr.flags.writeable = False
+            return arr
         frm = self._doc.get_frame(int(frame))
         pl = self._doc.get_cel(lyr.id, frm.id)
         if pl is None:

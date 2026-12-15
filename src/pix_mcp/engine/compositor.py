@@ -7,9 +7,10 @@ from typing import Protocol
 
 import numpy as np
 
-from pix_mcp.model import Document, GroupLayer, Layer
+from pix_mcp.model import AdjustmentLayer, Document, GroupLayer, Layer, VectorLayer
 
 from .blend import blend_atop, blend_over, float_to_rgba_u8, rgba_u8_to_float
+from .effects import apply_adjustment_layer, apply_layer_effects, render_svg_to_rgba
 
 BlobLookup = Callable[[str], np.ndarray]
 
@@ -81,17 +82,23 @@ def _background_canvas(doc: Document) -> tuple[np.ndarray, np.ndarray]:
     return rgb, alpha
 
 
+def _get_mask_float(layer: Layer, resolver: BlobResolver) -> np.ndarray | None:
+    if layer.mask_hash is None:
+        return None
+    mask = resolver.get_mask(layer.mask_hash)
+    return mask.astype(np.float32)[..., None] * np.float32(1.0 / 255.0)
+
+
 def _apply_layer_mask(
     alpha: np.ndarray, layer: Layer, resolver: BlobResolver
 ) -> np.ndarray:
-    if layer.mask_hash is None:
+    mask_f = _get_mask_float(layer, resolver)
+    if mask_f is None:
         return alpha
-    mask = resolver.get_mask(layer.mask_hash)
-    mask_f = mask.astype(np.float32)[..., None] * np.float32(1.0 / 255.0)
     return alpha * mask_f
 
 
-def _render_leaf_layer(
+def _render_leaf_base(
     doc: Document,
     layer: Layer,
     frame_id: str,
@@ -99,7 +106,26 @@ def _render_leaf_layer(
     group_dx: int,
     group_dy: int,
 ) -> tuple[np.ndarray, np.ndarray] | None:
-    """Render a RasterLayer or ReferenceLayer into straight float32 (rgb, alpha)."""
+    """Render a Raster, Reference, or Vector layer base (with cel opacity & mask, before effects & layer opacity)."""
+    if isinstance(layer, VectorLayer):
+        if not layer.svg or not layer.svg.strip():
+            return None
+        arr = render_svg_to_rgba(
+            layer.svg,
+            doc.width,
+            doc.height,
+            tuple(layer.font_files),
+        )
+        eff_dx = group_dx + layer.offset_x
+        eff_dy = group_dy + layer.offset_y
+        shifted = shift_rgba(arr, eff_dx, eff_dy)
+        rgb, a = rgba_u8_to_float(shifted)
+        a = _apply_layer_mask(a, layer, resolver)
+        return rgb, a
+
+    if isinstance(layer, AdjustmentLayer):
+        return None
+
     placement = doc.get_cel(layer.id, frame_id)
     if placement is None:
         return None
@@ -113,11 +139,21 @@ def _render_leaf_layer(
     shifted = shift_rgba(arr, eff_dx, eff_dy)
 
     rgb, a = rgba_u8_to_float(shifted)
-    eff_opacity = np.float32(placement.opacity * layer.opacity)
-    if eff_opacity != np.float32(1.0):
-        a = a * eff_opacity
+    if placement.opacity != 1.0:
+        a = a * np.float32(placement.opacity)
     a = _apply_layer_mask(a, layer, resolver)
     return rgb, a
+
+
+def _finalize_layer_render(
+    rgb: np.ndarray, alpha: np.ndarray, layer: Layer
+) -> tuple[np.ndarray, np.ndarray]:
+    """Apply non-destructive layer effects and then final layer opacity."""
+    if layer.effects:
+        rgb, alpha = apply_layer_effects(rgb, alpha, layer.effects)
+    if layer.opacity != 1.0:
+        alpha = alpha * np.float32(layer.opacity)
+    return rgb, alpha
 
 
 def _is_passthrough_group(group: GroupLayer) -> bool:
@@ -126,10 +162,11 @@ def _is_passthrough_group(group: GroupLayer) -> bool:
         and group.blend_mode == "normal"
         and group.opacity == 1.0
         and group.mask_hash is None
+        and not any(e.enabled for e in group.effects)
     )
 
 
-def _render_group_isolated(
+def _render_group_base(
     doc: Document,
     group: GroupLayer,
     frame_id: str,
@@ -138,7 +175,7 @@ def _render_group_isolated(
     group_dy: int,
     include_reference: bool,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Render a GroupLayer isolated into an empty buffer, then apply group opacity & mask."""
+    """Render a GroupLayer isolated into an empty buffer with group mask (before effects & opacity)."""
     rgb, a = _empty_float_canvas(doc.height, doc.width)
     children = doc.children_of(group.id)
     rgb, a = _composite_siblings(
@@ -152,10 +189,24 @@ def _render_group_isolated(
         group_dy + group.offset_y,
         include_reference=include_reference,
     )
-    if group.opacity != 1.0:
-        a = a * np.float32(group.opacity)
     a = _apply_layer_mask(a, group, resolver)
     return rgb, a
+
+
+def _render_layer_base_float(
+    doc: Document,
+    layer: Layer,
+    frame_id: str,
+    resolver: BlobResolver,
+    group_dx: int,
+    group_dy: int,
+    include_reference: bool,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    if layer.kind == "group":
+        return _render_group_base(
+            doc, layer, frame_id, resolver, group_dx, group_dy, include_reference
+        )
+    return _render_leaf_base(doc, layer, frame_id, resolver, group_dx, group_dy)
 
 
 def _render_layer_isolated_float(
@@ -167,11 +218,12 @@ def _render_layer_isolated_float(
     group_dy: int,
     include_reference: bool,
 ) -> tuple[np.ndarray, np.ndarray] | None:
-    if layer.kind == "group":
-        return _render_group_isolated(
-            doc, layer, frame_id, resolver, group_dx, group_dy, include_reference
-        )
-    return _render_leaf_layer(doc, layer, frame_id, resolver, group_dx, group_dy)
+    base = _render_layer_base_float(
+        doc, layer, frame_id, resolver, group_dx, group_dy, include_reference
+    )
+    if base is None:
+        return None
+    return _finalize_layer_render(base[0], base[1], layer)
 
 
 def _composite_siblings(
@@ -207,6 +259,11 @@ def _composite_siblings(
         if base.kind == "reference" and not include_reference:
             continue
 
+        if isinstance(base, AdjustmentLayer):
+            mask_f = _get_mask_float(base, resolver)
+            cb, ab = apply_adjustment_layer(cb, ab, base, doc, mask_f)
+            continue
+
         if not clipped:
             # No clipped layers attached: handle passthrough group directly
             if base.kind == "group" and _is_passthrough_group(base):
@@ -229,8 +286,9 @@ def _composite_siblings(
                     src_rgb, src_a = rendered
                     cb, ab = blend_over(cb, ab, src_rgb, src_a, base.blend_mode)
         else:
-            # Base layer with chained clipping masks (C -> B -> A all clip to base alpha)
-            base_rendered = _render_layer_isolated_float(
+            # Base layer with chained clipping masks (C -> B -> A all clip to base alpha,
+            # before applying base's own effects & opacity)
+            base_rendered = _render_layer_base_float(
                 doc, base, frame_id, resolver, group_dx, group_dy, include_reference
             )
             if base_rendered is None:
@@ -240,6 +298,12 @@ def _composite_siblings(
                 if not clip_layer.visible:
                     continue
                 if clip_layer.kind == "reference" and not include_reference:
+                    continue
+                if isinstance(clip_layer, AdjustmentLayer):
+                    mask_f = _get_mask_float(clip_layer, resolver)
+                    chain_rgb, chain_a = apply_adjustment_layer(
+                        chain_rgb, chain_a, clip_layer, doc, mask_f
+                    )
                     continue
                 clip_rendered = _render_layer_isolated_float(
                     doc,
@@ -256,6 +320,7 @@ def _composite_siblings(
                 chain_rgb, chain_a = blend_atop(
                     chain_rgb, chain_a, c_rgb, c_a, clip_layer.blend_mode
                 )
+            chain_rgb, chain_a = _finalize_layer_render(chain_rgb, chain_a, base)
             cb, ab = blend_over(cb, ab, chain_rgb, chain_a, base.blend_mode)
 
     return cb, ab

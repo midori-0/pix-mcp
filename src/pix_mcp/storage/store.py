@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import shutil
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -60,6 +61,22 @@ class DocumentStore:
         self.storage_dir.mkdir(parents=True, exist_ok=True)
         self.worker_lock = asyncio.Lock()
         self._records: dict[str, DocumentRecord] = {}
+        self._change_listeners: list[Callable[[str, str], None]] = []
+
+    def add_change_listener(self, callback: Callable[[str, str], None]) -> None:
+        if callback not in self._change_listeners:
+            self._change_listeners.append(callback)
+
+    def remove_change_listener(self, callback: Callable[[str, str], None]) -> None:
+        if callback in self._change_listeners:
+            self._change_listeners.remove(callback)
+
+    def _notify_change(self, image_id: str, event: str) -> None:
+        for cb in list(self._change_listeners):
+            try:
+                cb(image_id, event)
+            except Exception as exc:
+                logger.debug("Change listener error for %s (%s): %s", image_id, event, exc)
 
     def load_existing(self) -> list[str]:
         """Auto-discover and load all persisted documents from storage_dir."""
@@ -204,6 +221,7 @@ class DocumentStore:
         record = DocumentRecord(doc=doc, doc_dir=doc_dir, blobs=blobs)
         self._persist_manifest(record)
         self._records[resolved_id] = record
+        self._notify_change(resolved_id, "create")
         return record
 
     def register_external_document(
@@ -239,6 +257,7 @@ class DocumentStore:
         record = DocumentRecord(doc=doc, doc_dir=doc_dir, blobs=blobs)
         self._persist_manifest(record)
         self._records[doc.id] = record
+        self._notify_change(doc.id, "create")
         return record
 
     def commit_mutation(
@@ -264,6 +283,7 @@ class DocumentStore:
 
         record.doc = new_doc
         self._persist_manifest(record)
+        self._notify_change(record.doc.id, label)
 
     async def undo(self, image_id: str, steps: int = 1) -> dict[str, Any]:
         if steps < 1:
@@ -281,6 +301,7 @@ class DocumentStore:
             if applied > 0:
                 rec.doc.touch()
                 self._persist_manifest(rec)
+                self._notify_change(image_id, "undo")
             return {
                 "image_id": image_id,
                 "steps_undone": applied,
@@ -305,6 +326,7 @@ class DocumentStore:
             if applied > 0:
                 rec.doc.touch()
                 self._persist_manifest(rec)
+                self._notify_change(image_id, "redo")
             return {
                 "image_id": image_id,
                 "steps_redone": applied,
@@ -415,4 +437,5 @@ class DocumentStore:
             async with rec.lock:
                 del self._records[image_id]
                 shutil.rmtree(rec.doc_dir, ignore_errors=False)
+                self._notify_change(image_id, "delete")
                 return {"deleted": image_id}

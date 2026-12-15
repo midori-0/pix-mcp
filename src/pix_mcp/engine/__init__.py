@@ -16,6 +16,11 @@ from .compositor import (
     composite_onion_skin,
     shift_rgba,
 )
+from .effects import (
+    apply_adjustment_layer,
+    apply_layer_effects,
+    render_svg_to_rgba,
+)
 from .premul import (
     from_premul,
     premul_gaussian_blur,
@@ -29,7 +34,9 @@ __all__ = [
     "BLEND_FUNCTIONS",
     "BlobResolver",
     "DictBlobResolver",
+    "apply_adjustment_layer",
     "apply_blend_mode",
+    "apply_layer_effects",
     "blend_atop",
     "blend_over",
     "composite_frame",
@@ -41,6 +48,7 @@ __all__ = [
     "premul_lerp",
     "premul_resize",
     "premul_sharpen",
+    "render_svg_to_rgba",
     "rgba_u8_to_float",
     "shift_rgba",
     "to_premul",

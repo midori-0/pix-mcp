@@ -24,7 +24,14 @@ from pix_mcp.model import Document
 from pix_mcp.ops.primitives import draw_pixel_text
 
 InspectMode = Literal[
-    "composite", "layer", "layers_sheet", "filmstrip", "onion_skin", "palette"
+    "composite",
+    "layer",
+    "layers_sheet",
+    "filmstrip",
+    "onion_skin",
+    "palette",
+    "tiled_2x2",
+    "diff",
 ]
 
 
@@ -318,6 +325,98 @@ def _encode_png(arr: np.ndarray) -> bytes:
     return buf.getvalue()
 
 
+def _render_diff_triptych(
+    before_arr: np.ndarray,
+    after_arr: np.ndarray,
+    *,
+    before_label: str = "Before",
+    max_dim: int = 1024,
+    checkerboard: bool = True,
+) -> np.ndarray:
+    """Render a 3-panel horizontal comparison: Before | After | Amplified Diff Heatmap."""
+    bh, bw = before_arr.shape[0], before_arr.shape[1]
+    ah, aw = after_arr.shape[0], after_arr.shape[1]
+    h = max(bh, ah)
+    w = max(bw, aw)
+
+    b_pad = np.zeros((h, w, 4), dtype=np.uint8)
+    a_pad = np.zeros((h, w, 4), dtype=np.uint8)
+    b_pad[:bh, :bw] = before_arr
+    a_pad[:ah, :aw] = after_arr
+
+    delta = np.max(np.abs(b_pad.astype(np.int16) - a_pad.astype(np.int16)), axis=-1)
+    changed = delta > 0
+    changed_pct = 100.0 * float(np.count_nonzero(changed)) / float(max(1, h * w))
+
+    # Build amplified diff heatmap over dimmed context of `after`
+    after_luma = (
+        0.30 * a_pad[..., 0].astype(np.float32)
+        + 0.59 * a_pad[..., 1].astype(np.float32)
+        + 0.11 * a_pad[..., 2].astype(np.float32)
+    ) * (a_pad[..., 3].astype(np.float32) / 255.0)
+    base_gray = np.clip(after_luma * 0.35 + 22.0, 18.0, 110.0).astype(np.uint8)
+
+    heatmap = np.empty((h, w, 4), dtype=np.uint8)
+    heatmap[..., 0] = base_gray
+    heatmap[..., 1] = base_gray
+    heatmap[..., 2] = base_gray
+    heatmap[..., 3] = 255
+
+    if np.any(changed):
+        mag = np.clip(delta[changed].astype(np.float32) / 255.0 * 3.0, 0.0, 1.0)
+        # Magenta -> bright yellow-white intensity ramp
+        heatmap[changed, 0] = 255
+        heatmap[changed, 1] = np.rint(40.0 + mag * 215.0).astype(np.uint8)
+        heatmap[changed, 2] = np.rint(210.0 * (1.0 - mag * 0.75)).astype(np.uint8)
+        heatmap[changed, 3] = 255
+
+    panels = [
+        (before_label, b_pad, checkerboard),
+        ("After (Current)", a_pad, checkerboard),
+        (f"Diff ({changed_pct:.1f}%)", heatmap, False),
+    ]
+
+    pad = 6
+    header_h = 16
+    cols = 3
+    avail_w = max(32, (max_dim - pad * (cols + 1)) // cols)
+    avail_h = max(32, max_dim - header_h - 2 * pad)
+
+    if w <= avail_w and h <= avail_h and max(w, h) <= 256:
+        int_scale = max(1, min(avail_w // max(1, w), avail_h // max(1, h)))
+        tile_w, tile_h = w * int_scale, h * int_scale
+        resample_mode: Literal["nearest", "lanczos"] = "nearest"
+    else:
+        ratio = min(avail_w / max(1, w), avail_h / max(1, h), 1.0)
+        tile_w = max(1, int(round(w * ratio)))
+        tile_h = max(1, int(round(h * ratio)))
+        resample_mode = "lanczos"
+
+    cell_w = max(tile_w, 96)
+    total_w = cols * cell_w + (cols + 1) * pad
+    if total_w > max_dim:
+        cell_w = max(32, (max_dim - (cols + 1) * pad) // cols)
+        tile_w = min(tile_w, cell_w)
+        total_w = cols * cell_w + (cols + 1) * pad
+    cell_h = tile_h + header_h
+    total_h = cell_h + 2 * pad
+
+    out = np.full((total_h, total_w, 4), (24, 26, 34, 255), dtype=np.uint8)
+    for idx, (label, panel_arr, use_cb) in enumerate(panels):
+        x0 = pad + idx * (cell_w + pad)
+        y0 = pad
+        out[y0 : y0 + cell_h, x0 : x0 + cell_w] = (38, 41, 52, 255)
+        max_chars = max(1, (cell_w - 6) // 6)
+        draw_pixel_text(out, label[:max_chars], x0 + 3, y0 + 4, (230, 235, 245, 255), font="5x7", scale=1)
+        scaled = premul_resize(panel_arr, tile_w, tile_h, resample=resample_mode)
+        if use_cb:
+            scaled = _over_checkerboard(scaled, tile=6)
+        tx = x0 + (cell_w - tile_w) // 2
+        ty = y0 + header_h
+        out[ty : ty + tile_h, tx : tx + tile_w] = scaled
+    return out
+
+
 def render_inspect_image(
     doc: Document,
     resolver: BlobResolver,
@@ -336,6 +435,8 @@ def render_inspect_image(
     region_y: int | None = None,
     region_w: int | None = None,
     region_h: int | None = None,
+    compare_doc: Document | None = None,
+    compare_label: str = "Before",
 ) -> tuple[bytes, int, int]:
     """Render visual inspection PNG bytes plus output (width, height)."""
     max_dim = max(64, int(max_dim))
@@ -343,6 +444,26 @@ def render_inspect_image(
     if mode == "palette":
         arr = _render_palette_sheet(doc, max_dim=max_dim)
         return _encode_png(arr), arr.shape[1], arr.shape[0]
+
+    if mode == "diff":
+        if compare_doc is None:
+            raise ValueError(
+                "mode='diff' requires a previous Undo state or `compare_checkpoint` to compare against."
+            )
+        fidx = 0 if frame is None else int(frame)
+        after_arr = composite_frame(doc, fidx, resolver, include_reference=include_reference)
+        before_fidx = min(fidx, len(compare_doc.frames) - 1)
+        before_arr = composite_frame(
+            compare_doc, before_fidx, resolver, include_reference=include_reference
+        )
+        triptych = _render_diff_triptych(
+            before_arr,
+            after_arr,
+            before_label=compare_label,
+            max_dim=max_dim,
+            checkerboard=checkerboard,
+        )
+        return _encode_png(triptych), triptych.shape[1], triptych.shape[0]
 
     if mode == "filmstrip":
         seq = resolve_frame_sequence(doc, tag=tag)
@@ -359,7 +480,7 @@ def render_inspect_image(
         doc.get_frame(fidx)
         tiles = []
         for lyr in doc.layers:
-            if lyr.kind == "group":
+            if lyr.kind in ("group", "adjustment"):
                 continue
             if lyr.kind == "reference" and not include_reference:
                 continue
@@ -370,10 +491,13 @@ def render_inspect_image(
         arr = _render_labeled_2d_grid(tiles, max_dim=max_dim, checkerboard=checkerboard)
         return _encode_png(arr), arr.shape[1], arr.shape[0]
 
-    # Single-canvas modes: composite, layer, onion_skin
+    # Single-canvas modes: composite, layer, onion_skin, tiled_2x2
     fidx = 0 if frame is None else int(frame)
     if mode == "composite":
         raw = composite_frame(doc, fidx, resolver, include_reference=include_reference)
+    elif mode == "tiled_2x2":
+        base_tile = composite_frame(doc, fidx, resolver, include_reference=include_reference)
+        raw = np.tile(base_tile, (2, 2, 1))
     elif mode == "layer":
         target = doc.find_layer(layer_id)
         raw = composite_layer_isolated(doc, target.id, fidx, resolver, include_reference=True)

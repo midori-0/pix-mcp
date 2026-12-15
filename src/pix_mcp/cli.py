@@ -78,6 +78,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-worker-rss-mb", type=int, default=2048)
     parser.add_argument("--undo-depth", type=int, default=50)
     parser.add_argument(
+        "--preview-port",
+        type=int,
+        default=None,
+        help="Optional localhost port to start the live browser preview server with SSE reload.",
+    )
+    parser.add_argument(
+        "--preview-host",
+        default="127.0.0.1",
+        help="Bind host for the optional live browser preview server (default: 127.0.0.1).",
+    )
+    parser.add_argument(
         "--log-level",
         choices=["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"],
         default="WARNING",
@@ -105,11 +116,30 @@ def main(argv: Sequence[str] | None = None) -> None:
     )
     app = create_app(config)
 
+    preview_server = None
+    if args.preview_port is not None:
+        from pix_mcp.preview_server import LivePreviewServer
+
+        preview_server = LivePreviewServer(
+            app.store, host=args.preview_host, port=args.preview_port
+        )
+        preview_server.start()
+        logging.getLogger(__name__).info(
+            "Live preview server listening on http://%s:%d",
+            args.preview_host,
+            args.preview_port,
+        )
+
+    def _cleanup() -> None:
+        if preview_server is not None:
+            preview_server.stop()
+        app.store.flush_all()
+
     # Flush all persisted manifests cleanly on exit or termination signals
-    atexit.register(app.store.flush_all)
+    atexit.register(_cleanup)
 
     def _on_signal(signum: int, _frame: object) -> None:
-        app.store.flush_all()
+        _cleanup()
         raise SystemExit(128 + signum)
 
     signal.signal(signal.SIGTERM, _on_signal)

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pix_mcp.assets import FontRegistry, list_palette_names
-from pix_mcp.model import ALL_BLEND_MODES
+from pix_mcp.model import ALL_BLEND_MODES, ALL_MATERIAL_ROLES
 
 
 def build_scripting_guide(
@@ -17,6 +17,7 @@ def build_scripting_guide(
         f"- `{name}` (`{ver}`)" for name, ver in sorted(available_libs.items())
     )
     blend_list = ", ".join(f"`{m}`" for m in ALL_BLEND_MODES)
+    role_list = ", ".join(f"`{r}`" for r in ALL_MATERIAL_ROLES if r != "none")
 
     return f"""# `pix-mcp` Python Scripting Guide
 
@@ -35,19 +36,30 @@ Scripts execute in a **process-isolated warm Python worker** with atomic rollbac
 
 ## `doc` & `layer` API
 - Access layers: `lyr = doc.layer(ref=None)` (`None` = active/first raster, `str` = ID or exact name, `int` = bottom-to-top index).
-- Pixel buffers (canvas-sized `(H, W, 4)` uint8 straight-alpha RGBA, indexed `[y, x]`):
+- Layer kinds: `"raster"`, `"group"`, `"reference"`, `"vector"` (non-destructive SVG via `resvg_py`), `"adjustment"` (non-destructive live adjustment).
+- Pixel buffers (`raster` / `reference`, canvas-sized `(H, W, 4)` uint8 straight-alpha RGBA, indexed `[y, x]`):
   - `lyr.array` (writable NumPy array; read-only view if `lyr.locked` is True)
   - `lyr.to_pil()` / `lyr.from_pil(img)` (auto-converts mode, validates `(W, H)`)
   - `lyr.mask` (optional canvas-aligned `(H, W)` uint8 grayscale mask: `255`=visible, `0`=hidden)
-  - `lyr.offset` (`(dx, dy)` on active cel or `GroupLayer`), `lyr.cel_opacity`, `lyr.translate(dx, dy, wrap=False)`
+  - `lyr.offset` (`(dx, dy)` on active cel, `GroupLayer`, or `VectorLayer`), `lyr.cel_opacity`, `lyr.translate(dx, dy, wrap=False)`
   - `lyr.to_indices(palette=None)` (`-1` transparent, `0..N-1` palette index), `lyr.from_indices(indices)`, `lyr.remap_palette(mapping)`
-  - `lyr.clear()`, `lyr.fill(color)`, properties: `name`, `visible`, `opacity`, `blend_mode`, `locked`, `alpha_lock`, `clip_to_below`, `passthrough` (groups)
+  - `lyr.clear()`, `lyr.fill(color)`, properties: `name`, `visible`, `opacity`, `blend_mode`, `locked`, `alpha_lock`, `clip_to_below`, `passthrough` (groups), `material_role`
+- Vector layers (`kind="vector"`):
+  - `doc.add_vector_layer(name, svg, offset=(0, 0), font_files=None, ...)`
+  - `lyr.svg`, `lyr.font_files`, `lyr.offset`, `lyr.rasterize()` (auto re-renders crisply on `doc.resize_canvas`)
+- Non-destructive layer effects (`outline`, `drop_shadow`, `outer_glow`, `inner_shadow`, `color_overlay`):
+  - `lyr.add_effect(kind, **kwargs)`, `lyr.remove_effect(index_or_kind)`, `lyr.clear_effects()`, `lyr.effects`
+- Non-destructive adjustment layers (`hsl`, `levels`, `brightness_contrast`, `gradient_map`, `invert`, `posterize`, `dither`):
+  - `doc.add_adjustment_layer(name, adjustment, clip_to_below=False, **params)`, `lyr.adjustment`, `lyr.params`
+- PBR material maps ({role_list}):
+  - `doc.set_material_map(role, arr, name=None, visible=None)` (accepts 2D float `[0..1]`, 2D uint8, RGB, or RGBA; exports via `export-image(..., format="pbr")`)
 - Live compositing: `doc.composite(frame=None, include_reference=False) -> np.ndarray`
 - Structural / batch operations (atomic & single-undo):
-  - Layers: `doc.add_layer(name, kind="raster"|"group"|"reference", parent=None, index=None, blend_mode="normal", opacity=1.0)`, `doc.delete_layer(ref)`, `doc.duplicate_layer(ref, name=None)`, `doc.merge_down(ref=None)`, `doc.flatten_group(ref)`, `doc.flatten_all(include_reference=False)`
-  - Animation & cels: `doc.frame = i`, `doc.add_frame(index=None, duration_ms=100, duplicate_from=None, link_layers=None)`, `doc.update_frame(index, duration_ms)`, `doc.delete_frame(index)`, `doc.link_cel(layer_ref, src_frame, dst_frame)`, `doc.unlink_cel(layer_ref, frame=None)`, `doc.update_cel(layer_ref, frame=None, offset_x=None, offset_y=None, opacity=None)`
-  - Tags & palettes: `doc.set_tag(name, start_frame, end_frame, direction="forward"|"reverse"|"ping_pong")`, `doc.delete_tag(name)`, `doc.set_palette(colors=None, preset=None, palette_lock=None)`, `doc.extract_palette(max_colors=16, frame=None, set_as_palette=False)`
-  - Canvas & metadata: `doc.resize_canvas(width, height, anchor="center", resample=None|"nearest"|"bilinear"|"lanczos"|"scale2x")`, `doc.crop(x=None, y=None, width=None, height=None, trim_transparent=False)`, `doc.set_background(color)`, `doc.set_symmetry(mode, cx=None, cy=None, radial_segments=6)`, `doc.set_tile_size(tile_w, tile_h)`, `doc.set_slice(name, x, y, w, h, nine_slice=None, pivot=None)`, `doc.delete_slice(name)`, `doc.delete_checkpoint(name)`, `doc.meta[key] = value`
+  - Layers: `doc.add_layer(...)`, `doc.delete_layer(ref)`, `doc.duplicate_layer(ref, name=None)`, `doc.merge_down(ref=None)`, `doc.flatten_group(ref)`, `doc.flatten_all(include_reference=False)`
+  - Animation & cels: `doc.frame = i`, `doc.add_frame(...)`, `doc.update_frame(index, duration_ms)`, `doc.delete_frame(index)`, `doc.link_cel(...)`, `doc.unlink_cel(...)`, `doc.update_cel(...)`
+  - High-level animation helpers: `doc.tween_offset(layer, start_f, end_f, start_off, end_off, easing="linear", link_source_cel=True)`, `doc.tween_opacity(...)`, `doc.tween_transform(..., pixel_art=True)`, `doc.cycle_palette(layer, start_idx, end_idx, frame_count=None)`
+  - Tags & palettes: `doc.set_tag(name, start_frame, end_frame, direction="forward"|"reverse"|"ping_pong")`, `doc.delete_tag(name)`, `doc.set_palette(...)`, `doc.extract_palette(...)`
+  - Canvas & metadata: `doc.resize_canvas(width, height, anchor="center", resample=None|"nearest"|"bilinear"|"lanczos"|"scale2x")`, `doc.crop(...)`, `doc.set_background(color)`, `doc.set_symmetry(...)`, `doc.set_tile_size(tile_w, tile_h)`, `doc.set_slice(...)`, `doc.delete_slice(name)`, `doc.delete_checkpoint(name)`, `doc.meta[key] = value`
   - Selection (`(H, W)` uint8 mask, hard or feathered): `doc.select_rect`, `doc.select_ellipse`, `doc.select_polygon`, `doc.select_wand`, `doc.select_by_color`, `doc.select_from_alpha`, `doc.invert_selection`, `doc.grow_selection`, `doc.shrink_selection`, `doc.feather_selection`, `doc.clear_selection`, `with doc.ignore_selection():`
 
 ## Deterministic Commit Guards (Applied Automatically)
@@ -60,8 +72,9 @@ Scripts execute in a **process-isolated warm Python worker** with atomic rollbac
 - **In-place drawing** (mutates `arr` and returns `arr`):
   - `pixel_line`, `pixel_circle(..., fill=False)`, `pixel_ellipse(..., fill=False)`, `pixel_polygon(..., fill=False)`, `pixel_bezier`
   - `draw_pixel_text(arr, text, x, y, color, font="8x8", scale=1, spacing=1)`
-  - `draw_text(arr, text, x, y, color, font_path=None, size=16, antialiased=True)`
-  - `aa_draw(arr, draw_fn, supersample=4)` (premultiplied Lanczos downscale — zero dark fringes; `draw_fn(img, draw)`)
+  - `draw_text(arr, text, x, y, color, font_path=None, size=16, antialiased=True, letter_spacing=0.0)`
+  - `measure_text(text, font_path=None, font=None, size=16, scale=1, letter_spacing=0.0) -> dict`
+  - `aa_draw(arr, draw_fn, supersample=4)` (premultiplied Lanczos downscale — zero dark fringes)
   - `flood_fill(arr, x, y, color, tolerance=0, connectivity=4)`
   - `stamp(dst, brush, x, y, opacity=1.0, blend_mode="normal", scale=1.0, angle_deg=0.0, pixel_art=False)`
 - **Functional transforms & filters** (return a new array):
@@ -69,10 +82,19 @@ Scripts execute in a **process-isolated warm Python worker** with atomic rollbac
   - `scale2x(arr)`, `rotsprite(arr, angle_deg, expand=False)`
   - `dither(arr, palette, method="bayer2"|"bayer4"|"bayer8"|"floyd"|"atkinson"|"sierra")`
   - `ramp(base_color, steps=5, shadow_hue_shift=-20, highlight_hue_shift=15, light_range=(0.18, 0.90))`
-  - `replace_color`, `recolor_ramp`, `gradient(w, h, color_a, color_b, mode="linear"|"radial"|"conic", angle=0, dither_method=None)`, `gradient_map`
+  - `replace_color`, `recolor_ramp`, `gradient(...)`, `gradient_map`
   - `adjust_hsl`, `brightness_contrast`, `levels`, `invert`, `drop_shadow`, `gaussian_blur`, `sharpen`
-  - `normal_map_from_height(heightmap, strength=2.0)`, `relight_2d(albedo, normal_map, light_dir, light_color, ambient)`
-  - `apply_symmetry(arr, symmetry)`, `offset_wrap(arr, dx, dy)`
+  - `normal_map_from_height`, `relight_2d`, `apply_symmetry`, `offset_wrap`
+- **Seamless procedural noise & PBR materials**:
+  - `periodic_perlin`, `periodic_fbm`, `periodic_ridged`, `periodic_voronoi(w, h, cells_x=6, mode="f2_minus_f1"|"f1"|"f2"|"cell_id"|"all")`
+  - `wrap_sobel`, `height_to_normal(height, strength=2.0, wrap=True, flip_y=False)`, `cavity_ao`, `curvature_map`, `height_to_pbr(height, ...)`
+- **Headless GLSL shaders, 2D SDFs & 3D-to-2D mesh rendering**:
+  - `shader(w, h, fragment_glsl, uniforms=None, inputs=None)` (headless ModernGL; auto-provides `v_uv`, `u_resolution`, and Shadertoy `mainImage`)
+  - `sdf_eval(w, h, sdf_fn, fill_color=..., stroke_color=None, stroke_width=0.0, aa_width=1.5)` (pure-NumPy antialiased 2D SDFs)
+  - `render_mesh(mesh_or_path, w, h, rotation=(20, 35, 0), projection="orthographic"|"perspective", shading="lambert"|"toon"|"flat"|"normal"|"unlit", outline_color=None, passes="rgba"|"all")`
+- **2D FK rigging, smears & tilesets**:
+  - `Bone`, `render_fk_rig(w, h, bones, root=..., pixel_art=True)`, `smear_frame(prev_arr, next_arr, steps=5, color_tint=None)`, `resolve_easing(name)`
+  - `slice_tileset`, `assemble_tileset`, `validate_tileset_seams`, `preview_autotile_map(tiles, grid, mode="indices"|"bitmask4")`
 
 ## Supported W3C Blend Modes (16)
 {blend_list}
@@ -87,17 +109,4 @@ Scripts execute in a **process-isolated warm Python worker** with atomic rollbac
 
 ## Installed Libraries
 {libs_lines}
-
-## Quick Idioms
-```python
-# Pixel-art sprite with OKLCH shading ramp + 1px outline
-cols = pix.ops.ramp("#3b82f6", steps=4)
-lyr = doc.layer()
-pix.ops.pixel_circle(lyr.array, 16, 16, 10, cols[1], fill=True)
-pix.ops.pixel_circle(lyr.array, 13, 13, 5, cols[3], fill=True)
-lyr.array[:] = pix.ops.outline(lyr.array, "#111827", connectivity=4)
-
-# Antialiased 2D illustration (works without skia-python)
-pix.ops.aa_draw(doc.layer().array, lambda img, d: d.ellipse((32, 32, 224, 224), fill=(240, 90, 60, 255)), supersample=4)
-```
 """

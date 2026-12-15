@@ -47,7 +47,48 @@ ALL_BLEND_MODES: tuple[BlendMode, ...] = (
     "luminosity",
 )
 
-LayerKind = Literal["raster", "group", "reference"]
+LayerKind = Literal["raster", "group", "reference", "vector", "adjustment"]
+
+MaterialRole = Literal[
+    "none",
+    "albedo",
+    "normal",
+    "roughness",
+    "metallic",
+    "height",
+    "ao",
+    "emissive",
+]
+
+ALL_MATERIAL_ROLES: tuple[MaterialRole, ...] = (
+    "none",
+    "albedo",
+    "normal",
+    "roughness",
+    "metallic",
+    "height",
+    "ao",
+    "emissive",
+)
+
+AdjustmentKind = Literal[
+    "hsl",
+    "levels",
+    "brightness_contrast",
+    "gradient_map",
+    "invert",
+    "posterize",
+    "dither",
+]
+
+EffectKind = Literal[
+    "outline",
+    "drop_shadow",
+    "outer_glow",
+    "inner_shadow",
+    "color_overlay",
+]
+
 TagDirection = Literal["forward", "reverse", "ping_pong"]
 SymmetryMode = Literal["none", "vertical", "horizontal", "quad", "radial"]
 AnchorMode = Literal[

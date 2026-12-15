@@ -755,7 +755,7 @@ requires-dist = [
     { name = "freetype-py", specifier = ">=2.4" },
     { name = "imageio", specifier = ">=2.34" },
     { name = "matplotlib", specifier = ">=3.9" },
-    { name = "mcp", specifier = ">=1.2" },
+    { name = "mcp", specifier = ">=2.0" },
     { name = "moderngl", marker = "extra == '3d'", specifier = ">=5.11" },
     { name = "networkx", specifier = ">=3.3" },
     { name = "numba", marker = "extra == 'full'", specifier = ">=0.60" },

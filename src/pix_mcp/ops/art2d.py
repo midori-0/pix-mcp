@@ -610,6 +610,177 @@ def _find_default_ttf() -> Path | None:
     return None
 
 
+def measure_text(
+    text: str,
+    *,
+    font_path: str | None = None,
+    font: str | None = None,
+    size: int = 16,
+    scale: int = 1,
+    letter_spacing: float = 0.0,
+    line_spacing: float = 0.0,
+    font_registry: FontRegistry | None = None,
+) -> dict[str, Any]:
+    """Measure exact typographic metrics and tight ink bounding box for text.
+
+    Supports both TrueType/OpenType fonts (via `freetype-py`) and built-in/BDF
+    bitmap fonts (when `font="5x7"` / `"8x8"` / `.bdf` is passed).
+
+    Returns a dict with:
+      - `width`, `height`: layout bounding box in pixels
+      - `ink_bbox`: `[x0, y0, x1, y1]` tight ink box relative to `(0, 0)` (or `[0, 0, 0, 0]` if empty)
+      - `ink_width`, `ink_height`: tight rendered ink dimensions
+      - `ascent`, `descent`, `line_height`, `baseline_y`
+      - `lines`: per-line advance widths
+    """
+    reg = font_registry or _DEFAULT_FONT_REGISTRY
+    lines = text.split("\n")
+
+    if font is not None:
+        bf = reg.get_bitmap_font(font)
+        sc = max(1, int(scale))
+        step_x = (bf.width + 1) * sc + float(letter_spacing)
+        line_h = (bf.height + 2) * sc + float(line_spacing)
+        if not text:
+            return {
+                "width": 0.0,
+                "height": 0.0,
+                "ink_bbox": [0.0, 0.0, 0.0, 0.0],
+                "ink_width": 0.0,
+                "ink_height": 0.0,
+                "ascent": float(bf.height * sc),
+                "descent": 0.0,
+                "line_height": float(line_h),
+                "baseline_y": float(bf.height * sc),
+                "lines": [],
+            }
+        min_x = float("inf")
+        min_y = float("inf")
+        max_x = float("-inf")
+        max_y = float("-inf")
+        line_widths: list[float] = []
+        for row_idx, line in enumerate(lines):
+            y_off = row_idx * line_h
+            pen_x = 0.0
+            for ci, ch in enumerate(line):
+                glyph = bf.render_glyph(ch)
+                ys, xs = np.nonzero(glyph)
+                if len(xs) > 0:
+                    gx0 = pen_x + float(xs.min()) * sc
+                    gx1 = pen_x + float(xs.max() + 1) * sc
+                    gy0 = y_off + float(ys.min()) * sc
+                    gy1 = y_off + float(ys.max() + 1) * sc
+                    min_x = min(min_x, gx0)
+                    max_x = max(max_x, gx1)
+                    min_y = min(min_y, gy0)
+                    max_y = max(max_y, gy1)
+                pen_x += (bf.width * sc) if ci == len(line) - 1 else step_x
+            line_widths.append(pen_x)
+        has_ink = min_x < float("inf")
+        ink_bbox = [min_x, min_y, max_x, max_y] if has_ink else [0.0, 0.0, 0.0, 0.0]
+        total_w = max(line_widths, default=0.0)
+        total_h = max(0.0, (len(lines) - 1) * line_h + bf.height * sc)
+        return {
+            "width": float(total_w),
+            "height": float(total_h),
+            "ink_bbox": [float(v) for v in ink_bbox],
+            "ink_width": float(ink_bbox[2] - ink_bbox[0]),
+            "ink_height": float(ink_bbox[3] - ink_bbox[1]),
+            "ascent": float(bf.height * sc),
+            "descent": 0.0,
+            "line_height": float(line_h),
+            "baseline_y": float(bf.height * sc),
+            "lines": [float(v) for v in line_widths],
+        }
+
+    resolved = reg.resolve_scalable_font_path(font_path) if font_path else _find_default_ttf()
+    if resolved is None:
+        return measure_text(
+            text,
+            font="8x8",
+            scale=max(1, int(size) // 8),
+            letter_spacing=letter_spacing,
+            line_spacing=line_spacing,
+            font_registry=reg,
+        )
+
+    import freetype
+
+    face = freetype.Face(str(resolved))
+    face.set_pixel_sizes(0, max(1, int(size)))
+    ascent = float(face.size.ascender) / 64.0
+    descent = float(-face.size.descender) / 64.0
+    base_line_h = float(face.size.height) / 64.0
+    if base_line_h <= 0.0:
+        base_line_h = ascent + descent
+    line_h = base_line_h + float(line_spacing)
+
+    if not text:
+        return {
+            "width": 0.0,
+            "height": 0.0,
+            "ink_bbox": [0.0, 0.0, 0.0, 0.0],
+            "ink_width": 0.0,
+            "ink_height": 0.0,
+            "ascent": ascent,
+            "descent": descent,
+            "line_height": line_h,
+            "baseline_y": ascent,
+            "lines": [],
+        }
+
+    has_kerning = bool(face.has_kerning)
+    min_x = float("inf")
+    min_y = float("inf")
+    max_x = float("-inf")
+    max_y = float("-inf")
+    line_widths = []
+
+    for row_idx, line in enumerate(lines):
+        baseline_y = ascent + row_idx * line_h
+        pen_x = 0.0
+        prev_idx = 0
+        for ci, ch in enumerate(line):
+            glyph_idx = face.get_char_index(ch)
+            if has_kerning and prev_idx and glyph_idx:
+                kern = face.get_kerning(prev_idx, glyph_idx)
+                pen_x += float(kern.x) / 64.0
+            face.load_char(ch, freetype.FT_LOAD_RENDER)
+            slot = face.glyph
+            bm = slot.bitmap
+            if bm.width > 0 and bm.rows > 0:
+                gx0 = pen_x + float(slot.bitmap_left)
+                gy0 = baseline_y - float(slot.bitmap_top)
+                gx1 = gx0 + float(bm.width)
+                gy1 = gy0 + float(bm.rows)
+                min_x = min(min_x, gx0)
+                max_x = max(max_x, gx1)
+                min_y = min(min_y, gy0)
+                max_y = max(max_y, gy1)
+            pen_x += float(slot.advance.x) / 64.0
+            if ci < len(line) - 1:
+                pen_x += float(letter_spacing)
+            prev_idx = glyph_idx
+        line_widths.append(pen_x)
+
+    has_ink = min_x < float("inf")
+    ink_bbox = [min_x, min_y, max_x, max_y] if has_ink else [0.0, 0.0, 0.0, 0.0]
+    total_w = max(max(line_widths, default=0.0), ink_bbox[2] - min(0.0, ink_bbox[0]))
+    total_h = max(0.0, (len(lines) - 1) * line_h + ascent + descent)
+    return {
+        "width": float(total_w),
+        "height": float(total_h),
+        "ink_bbox": [float(v) for v in ink_bbox],
+        "ink_width": float(ink_bbox[2] - ink_bbox[0]),
+        "ink_height": float(ink_bbox[3] - ink_bbox[1]),
+        "ascent": ascent,
+        "descent": descent,
+        "line_height": line_h,
+        "baseline_y": ascent,
+        "lines": [float(v) for v in line_widths],
+    }
+
+
 def draw_text(
     arr: np.ndarray,
     text: str,
@@ -620,6 +791,7 @@ def draw_text(
     font_path: str | None = None,
     size: int = 16,
     antialiased: bool = True,
+    letter_spacing: float = 0.0,
     palette: PaletteLike | None = None,
     font_registry: FontRegistry | None = None,
 ) -> np.ndarray:
@@ -636,7 +808,20 @@ def draw_text(
     h, w = arr.shape[0], arr.shape[1]
     mask_img = Image.new("L", (w, h), 0)
     draw = ImageDraw.Draw(mask_img)
-    draw.text((int(x), int(y)), text, fill=255, font=pil_font)
+    if abs(float(letter_spacing)) <= 1e-6:
+        draw.text((int(x), int(y)), text, fill=255, font=pil_font)
+    else:
+        metrics = measure_text(
+            text, font_path=str(resolved), size=size, letter_spacing=letter_spacing, font_registry=reg
+        )
+        line_h = metrics["line_height"]
+        for row_idx, line in enumerate(text.split("\n")):
+            pen_x = float(x)
+            pen_y = float(y) + row_idx * line_h
+            for ch in line:
+                draw.text((int(round(pen_x)), int(round(pen_y))), ch, fill=255, font=pil_font)
+                adv = pil_font.getlength(ch)
+                pen_x += float(adv) + float(letter_spacing)
     mask_arr = np.asarray(mask_img, dtype=np.uint8)
     if not antialiased:
         mask_arr = np.where(mask_arr >= 128, np.uint8(255), np.uint8(0))

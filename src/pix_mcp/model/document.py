@@ -10,7 +10,9 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 from .types import (
     RGBA,
+    AdjustmentKind,
     BlendMode,
+    MaterialRole,
     SymmetryMode,
     TagDirection,
     cel_key,
@@ -113,6 +115,84 @@ class CelPlacement(BaseModel):
         return validate_safe_id(v, "cel_id")
 
 
+class OutlineEffect(BaseModel):
+    kind: Literal["outline"] = "outline"
+    enabled: bool = True
+    color: RGBA = (0, 0, 0, 255)
+    thickness: int = Field(default=1, ge=1, le=64)
+    connectivity: Literal[4, 8] = 4
+    position: Literal["outside", "inside", "center"] = "outside"
+
+    @field_validator("color")
+    @classmethod
+    def _check_color(cls, v: RGBA) -> RGBA:
+        return _validate_rgba(v)
+
+
+class DropShadowEffect(BaseModel):
+    kind: Literal["drop_shadow"] = "drop_shadow"
+    enabled: bool = True
+    color: RGBA = (0, 0, 0, 160)
+    dx: int = 2
+    dy: int = 2
+    blur: float = Field(default=2.0, ge=0.0, le=128.0)
+
+    @field_validator("color")
+    @classmethod
+    def _check_color(cls, v: RGBA) -> RGBA:
+        return _validate_rgba(v)
+
+
+class OuterGlowEffect(BaseModel):
+    kind: Literal["outer_glow"] = "outer_glow"
+    enabled: bool = True
+    color: RGBA = (255, 255, 200, 200)
+    radius: float = Field(default=4.0, ge=0.0, le=128.0)
+    strength: float = Field(default=1.0, ge=0.0, le=5.0)
+
+    @field_validator("color")
+    @classmethod
+    def _check_color(cls, v: RGBA) -> RGBA:
+        return _validate_rgba(v)
+
+
+class InnerShadowEffect(BaseModel):
+    kind: Literal["inner_shadow"] = "inner_shadow"
+    enabled: bool = True
+    color: RGBA = (0, 0, 0, 160)
+    dx: int = 2
+    dy: int = 2
+    blur: float = Field(default=2.0, ge=0.0, le=128.0)
+
+    @field_validator("color")
+    @classmethod
+    def _check_color(cls, v: RGBA) -> RGBA:
+        return _validate_rgba(v)
+
+
+class ColorOverlayEffect(BaseModel):
+    kind: Literal["color_overlay"] = "color_overlay"
+    enabled: bool = True
+    color: RGBA = (255, 255, 255, 255)
+    opacity: float = Field(default=1.0, ge=0.0, le=1.0)
+    blend_mode: BlendMode = "normal"
+
+    @field_validator("color")
+    @classmethod
+    def _check_color(cls, v: RGBA) -> RGBA:
+        return _validate_rgba(v)
+
+
+LayerEffect = Annotated[
+    OutlineEffect
+    | DropShadowEffect
+    | OuterGlowEffect
+    | InnerShadowEffect
+    | ColorOverlayEffect,
+    Field(discriminator="kind"),
+]
+
+
 class BaseLayer(BaseModel):
     id: str = Field(default_factory=new_layer_id)
     name: str
@@ -124,6 +204,8 @@ class BaseLayer(BaseModel):
     clip_to_below: bool = False
     mask_hash: str | None = None
     parent_id: str | None = None
+    effects: list[LayerEffect] = Field(default_factory=list)
+    material_role: MaterialRole = "none"
 
     @field_validator("id")
     @classmethod
@@ -153,7 +235,24 @@ class ReferenceLayer(BaseLayer):
     kind: Literal["reference"] = "reference"
 
 
-Layer = Annotated[RasterLayer | GroupLayer | ReferenceLayer, Field(discriminator="kind")]
+class VectorLayer(BaseLayer):
+    kind: Literal["vector"] = "vector"
+    svg: str = ""
+    offset_x: int = 0
+    offset_y: int = 0
+    font_files: list[str] = Field(default_factory=list)
+
+
+class AdjustmentLayer(BaseLayer):
+    kind: Literal["adjustment"] = "adjustment"
+    adjustment: AdjustmentKind = "hsl"
+    params: dict[str, Any] = Field(default_factory=dict)
+
+
+Layer = Annotated[
+    RasterLayer | GroupLayer | ReferenceLayer | VectorLayer | AdjustmentLayer,
+    Field(discriminator="kind"),
+]
 
 
 class Document(BaseModel):
@@ -244,8 +343,10 @@ class Document(BaseModel):
             lid, fid = split_cel_key(key)
             if lid not in layer_map:
                 raise ValueError(f"Cel placement references missing layer_id {lid!r}")
-            if layer_map[lid].kind == "group":
-                raise ValueError(f"GroupLayer {lid!r} cannot hold cel placements")
+            if layer_map[lid].kind in ("group", "vector", "adjustment"):
+                raise ValueError(
+                    f"Layer {lid!r} (kind={layer_map[lid].kind!r}) cannot hold cel placements"
+                )
             if fid not in frame_ids:
                 raise ValueError(f"Cel placement references missing frame_id {fid!r}")
             if placement.cel_id not in self.cel_contents:

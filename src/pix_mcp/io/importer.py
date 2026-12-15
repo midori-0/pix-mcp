@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
@@ -13,11 +15,15 @@ from pix_mcp.model import (
     Document,
     Frame,
     RasterLayer,
+    VectorLayer,
     cel_key,
     new_cel_id,
     sanitize_slug,
 )
 from pix_mcp.storage import DocumentStore, hash_rgba, validate_io_path
+
+from .aseprite import read_aseprite
+from .psd import read_psd
 
 
 def _extract_frames_from_pil(img: Image.Image) -> tuple[list[np.ndarray], list[int]]:
@@ -39,6 +45,113 @@ def _extract_frames_from_pil(img: Image.Image) -> tuple[list[np.ndarray], list[i
     return frames, durations
 
 
+_SVG_DIM_RE = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)")
+
+
+def _parse_svg_dimensions(svg_text: str) -> tuple[int, int]:
+    """Infer integer (width, height) from root <svg> width/height or viewBox attributes."""
+    try:
+        root = ET.fromstring(svg_text)
+    except ET.ParseError:
+        return (512, 512)
+
+    def _num(val: str | None) -> float | None:
+        if not val or "%" in val:
+            return None
+        m = _SVG_DIM_RE.match(val)
+        return float(m.group(1)) if m else None
+
+    w = _num(root.attrib.get("width"))
+    h = _num(root.attrib.get("height"))
+    if w is not None and h is not None and w > 0 and h > 0:
+        return (max(1, int(round(w))), max(1, int(round(h))))
+
+    vb = root.attrib.get("viewBox")
+    if vb:
+        parts = re.split(r"[\s,]+", vb.strip())
+        if len(parts) == 4:
+            try:
+                vw, vh = float(parts[2]), float(parts[3])
+                if vw > 0 and vh > 0:
+                    return (max(1, int(round(vw))), max(1, int(round(vh))))
+            except ValueError:
+                pass
+    return (512, 512)
+
+
+async def _import_svg_file(
+    store: DocumentStore,
+    resolved: Path,
+    *,
+    image_id: str | None,
+    layer_name: str | None,
+    name: str | None,
+) -> dict[str, Any]:
+    svg_text = resolved.read_text(encoding="utf-8")
+    src_w, src_h = _parse_svg_dimensions(svg_text)
+
+    if image_id is None:
+        store.validate_canvas_dimensions(src_w, src_h)
+        doc_name = name or resolved.stem
+        existing = set(store.list_ids())
+        if store.storage_dir.is_dir():
+            existing |= {p.name for p in store.storage_dir.iterdir() if p.is_dir()}
+        doc_id = sanitize_slug(doc_name, existing)
+        v_layer = VectorLayer(name=layer_name or "Vector 1", svg=svg_text)
+        frm = Frame(duration_ms=100)
+        doc = Document(
+            id=doc_id,
+            name=doc_name,
+            width=src_w,
+            height=src_h,
+            layers=[v_layer],
+            frames=[frm],
+            active_layer_id=v_layer.id,
+        )
+        async with store.worker_lock:
+            store.register_external_document(doc, {})
+        return {
+            "image_id": doc_id,
+            "name": doc_name,
+            "created": True,
+            "format": "svg",
+            "width": src_w,
+            "height": src_h,
+            "frame_count": 1,
+            "layer_id": v_layer.id,
+            "layer_name": v_layer.name,
+            "layer_kind": "vector",
+        }
+
+    rec = store.get_record(image_id)
+    async with rec.lock:
+        updated = rec.doc.clone()
+        target_name = layer_name or resolved.stem
+        existing_vec = next(
+            (l for l in updated.layers if isinstance(l, VectorLayer) and l.name == target_name),
+            None,
+        )
+        if existing_vec is not None:
+            existing_vec.svg = svg_text
+            target = existing_vec
+        else:
+            if len(updated.layers) >= store.config.max_layers:
+                raise ValueError(f"Cannot exceed max_layers ({store.config.max_layers}).")
+            target = VectorLayer(name=target_name, svg=svg_text)
+            updated.layers.append(target)
+        store.commit_mutation(rec, updated, label=f"import-svg:{resolved.name}")
+        return {
+            "image_id": rec.doc.id,
+            "created": False,
+            "format": "svg",
+            "layer_id": target.id,
+            "layer_name": target.name,
+            "layer_kind": "vector",
+            "imported_size": [src_w, src_h],
+            "canvas_size": [updated.width, updated.height],
+        }
+
+
 async def import_image_file(
     store: DocumentStore,
     path: str | Path,
@@ -48,8 +161,45 @@ async def import_image_file(
     frame: int = 0,
     name: str | None = None,
 ) -> dict[str, Any]:
-    """Import PNG/GIF/WebP/APNG as a new document or into an existing document layer/frame."""
+    """Import PNG/GIF/WebP/APNG/SVG as a new document or into an existing document layer/frame."""
     resolved = validate_io_path(path, store.config.allowed_io_dirs, must_exist=True)
+
+    if resolved.suffix.lower() == ".svg":
+        return await _import_svg_file(
+            store, resolved, image_id=image_id, layer_name=layer_name, name=name
+        )
+
+    if resolved.suffix.lower() in (".ase", ".aseprite", ".psd"):
+        if image_id is not None:
+            raise ValueError(
+                f"Importing multi-layer {resolved.suffix} files creates a new document; omit image_id."
+            )
+        doc_name = name or resolved.stem
+        existing = set(store.list_ids())
+        if store.storage_dir.is_dir():
+            existing |= {p.name for p in store.storage_dir.iterdir() if p.is_dir()}
+        doc_id = sanitize_slug(doc_name, existing)
+        if resolved.suffix.lower() == ".psd":
+            doc, rgba_blobs = read_psd(resolved, doc_id=doc_id, name=doc_name)
+            fmt_label = "psd"
+        else:
+            doc, rgba_blobs = read_aseprite(resolved, doc_id=doc_id, name=doc_name)
+            fmt_label = "aseprite"
+        store.validate_document_limits(doc)
+        async with store.worker_lock:
+            store.register_external_document(doc, rgba_blobs)
+        return {
+            "image_id": doc.id,
+            "name": doc.name,
+            "created": True,
+            "format": fmt_label,
+            "width": doc.width,
+            "height": doc.height,
+            "layer_count": len(doc.layers),
+            "frame_count": len(doc.frames),
+            "tag_count": len(doc.tags),
+            "slice_count": len(doc.slices),
+        }
 
     with Image.open(resolved) as img:
         raw_frames, durations = _extract_frames_from_pil(img)
@@ -122,7 +272,7 @@ async def import_image_file(
         target_layer: RasterLayer | None = None
         if layer_name is not None:
             for lyr in updated.layers:
-                if lyr.name == layer_name and lyr.kind != "group":
+                if lyr.name == layer_name and lyr.kind in ("raster", "reference"):
                     target_layer = lyr  # type: ignore[assignment]
                     break
             if target_layer is None:
@@ -138,8 +288,10 @@ async def import_image_file(
                     updated.set_cel(target_layer.id, f_item.id, CelPlacement(cel_id=cid))
         else:
             found = updated.find_layer(None)
-            if found.kind == "group":
-                raise TypeError("Active layer is a GroupLayer; pass layer_name to import.")
+            if found.kind not in ("raster", "reference"):
+                raise TypeError(
+                    f"Active layer has kind={found.kind!r}; pass layer_name to import raster pixels."
+                )
             target_layer = found  # type: ignore[assignment]
 
         # Fit imported frame 0 into canvas (top-left, clipped if larger, zero-padded if smaller)

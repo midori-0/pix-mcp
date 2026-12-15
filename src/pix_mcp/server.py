@@ -19,6 +19,8 @@ from pix_mcp.inspect import analyze_document_frame, build_scripting_guide, rende
 from pix_mcp.io import export_document, import_image_file
 from pix_mcp.model import (
     ALL_BLEND_MODES,
+    ALL_MATERIAL_ROLES,
+    AdjustmentLayer,
     CelPlacement,
     Document,
     Frame,
@@ -27,11 +29,18 @@ from pix_mcp.model import (
     PaletteEntry,
     RasterLayer,
     ReferenceLayer,
+    VectorLayer,
     new_cel_id,
 )
 from pix_mcp.ops import parse_color
 from pix_mcp.runner import WorkerManager
-from pix_mcp.storage import DocumentRecord, DocumentStore, ServerConfig
+from pix_mcp.storage import (
+    CheckpointRecord,
+    DocumentRecord,
+    DocumentStore,
+    ServerConfig,
+    safe_checkpoint_path,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -90,12 +99,22 @@ def _build_layer_tree(doc: Document, parent_id: str | None = None) -> list[dict[
             "clip_to_below": lyr.clip_to_below,
             "has_mask": lyr.mask_hash is not None,
             "parent_id": lyr.parent_id,
+            "material_role": lyr.material_role,
+            "effects": [e.model_dump(mode="json") for e in lyr.effects],
         }
         if lyr.kind == "group":
             node["passthrough"] = lyr.passthrough
             node["offset_x"] = lyr.offset_x
             node["offset_y"] = lyr.offset_y
             node["children"] = _build_layer_tree(doc, lyr.id)
+        elif isinstance(lyr, VectorLayer):
+            node["offset_x"] = lyr.offset_x
+            node["offset_y"] = lyr.offset_y
+            node["svg_length"] = len(lyr.svg)
+            node["font_files"] = list(lyr.font_files)
+        elif isinstance(lyr, AdjustmentLayer):
+            node["adjustment"] = lyr.adjustment
+            node["params"] = dict(lyr.params)
         nodes.append(node)
     return nodes
 
@@ -469,22 +488,45 @@ class PixMCPApp:
 
         @self.mcp.tool(
             name="add-layer",
-            description="Add a new raster, group, or reference layer to an image document.",
+            description="Add a new raster, group, reference, vector, or adjustment layer to an image document.",
             structured_output=False,
         )
         async def add_layer(
             image_id: str,
             name: str,
-            kind: Literal["raster", "group", "reference"] = "raster",
+            kind: Literal["raster", "group", "reference", "vector", "adjustment"] = "raster",
             parent_id: str | None = None,
             index: int | None = None,
             blend_mode: str = "normal",
             opacity: float = 1.0,
+            svg: str | None = None,
+            adjustment: Literal[
+                "hsl",
+                "levels",
+                "brightness_contrast",
+                "gradient_map",
+                "invert",
+                "posterize",
+                "dither",
+            ]
+            | None = None,
+            material_role: Literal[
+                "none",
+                "albedo",
+                "normal",
+                "roughness",
+                "metallic",
+                "height",
+                "ao",
+                "emissive",
+            ] = "none",
         ) -> types.CallToolResult:
             try:
                 bm = _validate_blend_mode(blend_mode)
                 if not 0.0 <= opacity <= 1.0:
                     raise ValueError(f"opacity must be in 0.0..1.0, got {opacity}")
+                if material_role not in ALL_MATERIAL_ROLES:
+                    raise ValueError(f"Invalid material_role: {material_role!r}")
                 rec = self.store.get_record(image_id)
                 async with rec.lock:
                     updated = rec.doc.clone()
@@ -498,15 +540,45 @@ class PixMCPApp:
                     new_layer: Layer
                     if kind == "raster":
                         new_layer = RasterLayer(
-                            name=name, parent_id=parent_id, blend_mode=bm, opacity=opacity
+                            name=name,
+                            parent_id=parent_id,
+                            blend_mode=bm,
+                            opacity=opacity,
+                            material_role=material_role,
                         )
                     elif kind == "group":
                         new_layer = GroupLayer(
-                            name=name, parent_id=parent_id, blend_mode=bm, opacity=opacity
+                            name=name,
+                            parent_id=parent_id,
+                            blend_mode=bm,
+                            opacity=opacity,
+                            material_role=material_role,
+                        )
+                    elif kind == "vector":
+                        new_layer = VectorLayer(
+                            name=name,
+                            parent_id=parent_id,
+                            blend_mode=bm,
+                            opacity=opacity,
+                            svg=svg or "",
+                            material_role=material_role,
+                        )
+                    elif kind == "adjustment":
+                        new_layer = AdjustmentLayer(
+                            name=name,
+                            parent_id=parent_id,
+                            blend_mode=bm,
+                            opacity=opacity,
+                            adjustment=adjustment or "hsl",
+                            material_role=material_role,
                         )
                     else:
                         new_layer = ReferenceLayer(
-                            name=name, parent_id=parent_id, blend_mode=bm, opacity=opacity
+                            name=name,
+                            parent_id=parent_id,
+                            blend_mode=bm,
+                            opacity=opacity,
+                            material_role=material_role,
                         )
 
                     if index is None:
@@ -522,7 +594,7 @@ class PixMCPApp:
                         else:
                             updated.layers.insert(sib_pos[index], new_layer)
 
-                    if kind != "group":
+                    if kind in ("raster", "reference"):
                         empty = np.zeros((updated.height, updated.width, 4), dtype=np.uint8)
                         empty_hash = rec.blobs.put_rgba(empty)
                         for frm in updated.frames:
@@ -540,6 +612,7 @@ class PixMCPApp:
                             "name": new_layer.name,
                             "kind": new_layer.kind,
                             "parent_id": new_layer.parent_id,
+                            "material_role": new_layer.material_role,
                         }
                     )
             except Exception as exc:
@@ -549,7 +622,7 @@ class PixMCPApp:
             name="update-layer",
             description=(
                 "Update properties, hierarchy (parent_id/index; pass parent_id='' to move to root), "
-                "or group settings on an existing layer."
+                "material_role, vector SVG, adjustment kind, or group settings on an existing layer."
             ),
             structured_output=False,
         )
@@ -568,6 +641,28 @@ class PixMCPApp:
             passthrough: bool | None = None,
             group_offset_x: int | None = None,
             group_offset_y: int | None = None,
+            material_role: Literal[
+                "none",
+                "albedo",
+                "normal",
+                "roughness",
+                "metallic",
+                "height",
+                "ao",
+                "emissive",
+            ]
+            | None = None,
+            svg: str | None = None,
+            adjustment: Literal[
+                "hsl",
+                "levels",
+                "brightness_contrast",
+                "gradient_map",
+                "invert",
+                "posterize",
+                "dither",
+            ]
+            | None = None,
         ) -> types.CallToolResult:
             try:
                 rec = self.store.get_record(image_id)
@@ -593,15 +688,35 @@ class PixMCPApp:
                         lyr.alpha_lock = alpha_lock
                     if clip_to_below is not None:
                         lyr.clip_to_below = clip_to_below
+                    if material_role is not None:
+                        lyr.material_role = material_role
 
-                    if passthrough is not None or group_offset_x is not None or group_offset_y is not None:
+                    if svg is not None:
+                        if not isinstance(lyr, VectorLayer):
+                            raise TypeError(
+                                f"Layer {lyr.name!r} (kind={lyr.kind!r}) is not a VectorLayer."
+                            )
+                        lyr.svg = svg
+                    if adjustment is not None:
+                        if not isinstance(lyr, AdjustmentLayer):
+                            raise TypeError(
+                                f"Layer {lyr.name!r} (kind={lyr.kind!r}) is not an AdjustmentLayer."
+                            )
+                        lyr.adjustment = adjustment
+
+                    if passthrough is not None:
                         if lyr.kind != "group":
                             raise TypeError(
                                 f"Layer {lyr.name!r} ({lyr.id}) is not a GroupLayer; "
-                                "passthrough and group offsets only apply to groups."
+                                "passthrough only applies to groups."
                             )
-                        if passthrough is not None:
-                            lyr.passthrough = passthrough
+                        lyr.passthrough = passthrough
+                    if group_offset_x is not None or group_offset_y is not None:
+                        if not isinstance(lyr, (GroupLayer, VectorLayer)):
+                            raise TypeError(
+                                f"Layer {lyr.name!r} ({lyr.id}) is not a GroupLayer or VectorLayer; "
+                                "group offsets only apply to groups and vector layers."
+                            )
                         if group_offset_x is not None:
                             lyr.offset_x = int(group_offset_x)
                         if group_offset_y is not None:
@@ -736,7 +851,7 @@ class PixMCPApp:
                     empty_hash = rec.blobs.put_rgba(empty)
 
                     for lyr in updated.layers:
-                        if lyr.kind == "group":
+                        if lyr.kind not in ("raster", "reference"):
                             continue
                         if src_frame is not None:
                             src_pl = updated.get_cel(lyr.id, src_frame.id)
@@ -915,15 +1030,23 @@ class PixMCPApp:
             name="inspect-image",
             description=(
                 "Render a visual PNG preview of a document (composite, isolated layer, 2D "
-                "layers_sheet, 2D filmstrip, onion_skin, or palette) with bidirectional smart "
-                "auto-scaling, optional region crop, checkerboard, pixel grid, and coordinate ruler."
+                "layers_sheet, 2D filmstrip, onion_skin, palette, tiled_2x2 seamless preview, "
+                "or 3-panel diff against previous Undo state or compare_checkpoint) with "
+                "bidirectional smart auto-scaling, optional region crop, checkerboard, grid, and ruler."
             ),
             structured_output=False,
         )
         async def inspect_image(
             image_id: str,
             mode: Literal[
-                "composite", "layer", "layers_sheet", "filmstrip", "onion_skin", "palette"
+                "composite",
+                "layer",
+                "layers_sheet",
+                "filmstrip",
+                "onion_skin",
+                "palette",
+                "tiled_2x2",
+                "diff",
             ] = "composite",
             frame: int | None = None,
             layer_id: str | None = None,
@@ -938,10 +1061,29 @@ class PixMCPApp:
             region_y: int | None = None,
             region_w: int | None = None,
             region_h: int | None = None,
+            compare_checkpoint: str | None = None,
         ) -> types.CallToolResult:
             try:
                 rec = self.store.get_record(image_id)
                 async with rec.lock:
+                    compare_doc: Document | None = None
+                    compare_label = "Before"
+                    if mode == "diff":
+                        if compare_checkpoint is not None:
+                            cp_path = safe_checkpoint_path(rec.doc_dir, compare_checkpoint)
+                            if not cp_path.is_file():
+                                avail = [c["name"] for c in self.store.list_checkpoints(image_id)]
+                                raise KeyError(
+                                    f"Checkpoint {compare_checkpoint!r} not found. Available: {avail}"
+                                )
+                            cp = CheckpointRecord.model_validate(orjson.loads(cp_path.read_bytes()))
+                            compare_doc = cp.document
+                            compare_label = f"CP:{compare_checkpoint}"
+                        elif rec.undo_stack:
+                            prev = rec.undo_stack[-1]
+                            compare_doc = prev.document
+                            compare_label = f"Prev:{prev.label}"
+
                     png_bytes, out_w, out_h = render_inspect_image(
                         rec.doc,
                         rec.blobs,
@@ -959,6 +1101,8 @@ class PixMCPApp:
                         region_y=region_y,
                         region_w=region_w,
                         region_h=region_h,
+                        compare_doc=compare_doc,
+                        compare_label=compare_label,
                     )
                 meta = {
                     "image_id": image_id,
@@ -980,7 +1124,8 @@ class PixMCPApp:
             name="analyze-image",
             description=(
                 "Return quantitative JSON QA metrics: bounding box, per-layer bounds, coverage %, "
-                "unique & top colors, out-of-palette count, orphan pixels, symmetry & tileability scores."
+                "unique & top colors, out-of-palette count, orphan pixels, symmetry & tileability scores, "
+                "visual balance (center of mass & margins), WCAG 2.1 contrast ratio, and pixel-art QA (jaggies & banding)."
             ),
             structured_output=False,
         )
@@ -1022,8 +1167,8 @@ class PixMCPApp:
         @self.mcp.tool(
             name="import-image",
             description=(
-                "Import a PNG, GIF, WebP, or APNG file as a new document (preserving animated "
-                "frames & durations) or into an existing document's layer/frame."
+                "Import a PNG, GIF, WebP, APNG, SVG (as VectorLayer), Aseprite (.ase/.aseprite), "
+                "or Adobe Photoshop (.psd) file as a new document or into an existing layer/frame."
             ),
             structured_output=False,
         )
@@ -1050,16 +1195,31 @@ class PixMCPApp:
         @self.mcp.tool(
             name="export-image",
             description=(
-                "Export an image or animation to PNG (RGBA or exact indexed), animated GIF "
-                "(disposal=2 transparency), lossless WebP, APNG, packed/grid spritesheet (+Aseprite JSON), "
-                "or individual layer PNGs."
+                "Export an image or animation to PNG (RGBA or indexed), GIF (disposal=2), WebP, "
+                "APNG, spritesheet (+Aseprite JSON), individual layer PNGs, standalone SVG, "
+                "multi-resolution ICO, PBR map pack (+ORM & JSON), MP4/WebM video (ffmpeg), "
+                "native Aseprite (.aseprite), or multi-layer Photoshop (.psd)."
             ),
             structured_output=False,
         )
         async def export_image(
             image_id: str,
             path: str,
-            format: Literal["png", "gif", "webp", "apng", "spritesheet", "layers"] = "png",
+            format: Literal[
+                "png",
+                "gif",
+                "webp",
+                "apng",
+                "spritesheet",
+                "layers",
+                "svg",
+                "ico",
+                "pbr",
+                "mp4",
+                "webm",
+                "aseprite",
+                "psd",
+            ] = "png",
             scale: int = 1,
             frame: int | None = None,
             tag: str | None = None,
